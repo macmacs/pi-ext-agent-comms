@@ -15,7 +15,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   Theme,
-} from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
 import {
   getEditorHost,
   installEditorHost,
@@ -30,19 +30,31 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
   fuzzyFilter,
-} from "@mariozechner/pi-tui";
+} from "@earendil-works/pi-tui";
 import type {
   AutocompleteItem,
   AutocompleteProvider,
-} from "@mariozechner/pi-tui";
+} from "@earendil-works/pi-tui";
 import { spawnSync } from "node:child_process";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import * as net from "node:net";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { pickLevelOneName } from "./naming.ts";
+import { registerComsSetup } from "./coms-setup.ts";
+import { registerComsModels } from "./coms-models.ts";
+import {
+  expandCommon,
+  migrationFindings,
+  migrationNotice,
+  needsMigration,
+  registerComsRoles,
+  rosterForPrompt,
+  runComsRoles,
+} from "./coms-roles.ts";
 import { complete } from "@earendil-works/pi-ai/compat";
 
 // ━━ Constants ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -54,13 +66,33 @@ const MAX_RELAY_DEPTH = 5; // max hops a status event propagates up the agent tr
 const PING_INTERVAL_MS = Number(process.env.PI_COMS_PING_INTERVAL_MS) || 10_000;
 const KEEPALIVE_INTERVAL_MS = 30_000;
 const TREE_PING_HOP_TIMEOUT_MS = 3_000;
+// All sendEnvelope users expect a prompt ack (prompt/ping/tree_ping/respawn),
+// so a wedged peer that never acks must not hang the calling tool forever.
+const SEND_TIMEOUT_MS = 15_000;
 const TREE_PING_MAX_DEPTH = 5;
 const STALE_TIMEOUT_MS = PING_INTERVAL_MS * 3; // evict after 3 missed cascade cycles
+// Anthropic's prompt cache TTL. A session idle longer than this has a cold
+// cache anyway, so respawning it costs nothing in cache terms and shedding the
+// stale context is pure win. Drives the idle/stale reporting in coms_list and
+// the orchestrator's cold-respawn decisions.
+const CACHE_TTL_MS =
+  Number(process.env.PI_COMS_CACHE_TTL_MS) || 5 * 60_000;
 const IS_ROOT = !process.env.PI_PARENT_SESSION;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LINE_CAP_BYTES = 64 * 1024;
 
-const FALLBACK_PALETTE = [
+// Sigil that addresses a peer agent, e.g. `%oracle`. NOT `@`: that belongs to
+// pi's built-in path completion and stealing it broke `@some/path`. `%` has no
+// meaning in paths, globs, shells or markdown, so the two never collide.
+const PEER_SIGIL = "%";
+// Matches `%<token>` at line start or after whitespace only, so `100%done` and
+// URL escapes like `%20` never trigger the peer dropdown.
+const PEER_TOKEN = /(?:^|\s)%([^\s%]*)$/;
+// Leading sigil the tools tolerate on a target name. `@` stays accepted for
+// back-compat with older transcripts and habits.
+const PEER_SIGIL_PREFIX = /^[%@]/;
+
+export const FALLBACK_PALETTE = [
   "#72F1B8",
   "#36F9F6",
   "#FF7EDB",
@@ -73,7 +105,13 @@ const FALLBACK_PALETTE = [
 
 // ━━ Types ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-type EnvelopeType = "prompt" | "ping" | "tree_ping";
+type EnvelopeType =
+  | "prompt"
+  | "ping"
+  | "tree_ping"
+  | "respawn_request"
+  | "respawn_cold"
+  | "interrupt";
 
 interface Envelope {
   type: EnvelopeType;
@@ -90,6 +128,39 @@ interface PromptEnvelope extends Envelope {
   sender_name: string;
   sender_cwd: string;
   conversation_id?: string | null;
+}
+
+interface RespawnRequestEnvelope extends Envelope {
+  type: "respawn_request";
+  reason?: string | null;
+  sender_name: string;
+  sender_cwd: string;
+  conversation_id?: string | null;
+}
+
+// Cold respawn: the sender DECIDES, the receiving extension executes without
+// ever waking the LLM. Deliberately not a "request" like the above - no message
+// is delivered to the peer and no turn is triggered, so the peer never pays to
+// reheat the stale context it is about to discard. The note is seeded as stored
+// context for whenever the peer is next prompted.
+interface RespawnColdEnvelope extends Envelope {
+  type: "respawn_cold";
+  note?: string | null;
+  reason?: string | null;
+  sender_name: string;
+  sender_cwd: string;
+  conversation_id?: string | null;
+}
+
+// Interrupt: the sender stops the peer's current turn and drops every coms
+// message still waiting in the peer's inbox, then (optionally) hands it one
+// fresh prompt. Exists because queued messages go stale: without it a peer
+// works through old orders one by one after the plan has changed.
+interface InterruptEnvelope extends Envelope {
+  type: "interrupt";
+  prompt?: string | null;
+  sender_name: string;
+  sender_cwd: string;
 }
 
 interface PingEnvelope extends Envelope {
@@ -132,6 +203,10 @@ interface AgentCard {
   context_used_pct: number;
   is_running?: boolean;
   is_blocked?: boolean;
+  // When the peer's last turn ended, so callers can compute idle time from the
+  // LIVE peer rather than the registry snapshot (which only refreshes on the
+  // keepalive tick). Optional: an older peer simply omits it.
+  last_turn_end_at?: string | null;
 }
 
 interface Pong {
@@ -145,6 +220,7 @@ interface StatusMessage {
   is_running: boolean;
   is_blocked?: boolean;
   closing?: boolean;
+  respawning?: boolean;
   // Relay fields — present when this event was forwarded up the tree.
   // origin_session is WHO this event is about (may differ from sender_session).
   // Falls back to sender_session for compat with older coms instances.
@@ -171,9 +247,11 @@ interface RegistryEntry {
   queue_depth?: number;
   is_running?: boolean;
   heartbeat_at?: string;
-  tmux_session?: string;
-  tmux_window?: string;
-  tmux_pane?: string;
+  // When this agent's last turn ENDED. Absent means "no turn has ended yet"
+  // (fresh or cold-respawned session), which reads as fully idle. Optional so
+  // entries written by an older coms build still parse; every reader treats a
+  // missing value as unknown rather than zero.
+  last_turn_end_at?: string;
 }
 
 // Minimal context for the currently-running coms-initiated turn — used only
@@ -193,7 +271,7 @@ interface InboundContext {
 // when it was actually triggered by an inbound coms message — not merely because
 // an inbound happens to be sitting in the queue while some other turn (e.g. a
 // proactive self-investigation) completes.
-function findTurnInitiator(branch: any[]): any | null {
+export function findTurnInitiator(branch: any[]): any | null {
   for (let i = branch.length - 1; i >= 0; i--) {
     const e = branch[i];
     if (e.type === "custom_message") return e;
@@ -203,11 +281,62 @@ function findTurnInitiator(branch: any[]): any | null {
   return null;
 }
 
+// ━━ Inbox ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// A coms message that arrived while the agent was busy. coms holds these
+// itself instead of handing them to pi's follow-up queue, because an
+// extension cannot clear pi's queue: once a message is in there, the agent
+// will run it, however stale it is. In our own inbox, coms_interrupt can drop
+// them.
+export interface InboxItem {
+  msg_id: string;
+  hops: number;
+  sender_name: string;
+  content: string;
+}
+
+// The message an interrupted agent reads. Says who interrupted, whether a
+// turn was stopped, and which queued messages were dropped (so the agent
+// knows they existed and can ask the sender if one still matters).
+export function formatInterruptNotice(opts: {
+  sender: string;
+  prompt: string | null;
+  aborted: boolean;
+  dropped: Pick<InboxItem, "msg_id" | "sender_name">[];
+}): string {
+  const lines: string[] = [];
+  lines.push(
+    opts.prompt
+      ? `[coms · INTERRUPT from ${opts.sender} · reply via coms_send target="${opts.sender}" if needed]`
+      : `[coms · INTERRUPT from ${opts.sender}]`,
+  );
+  lines.push("");
+  lines.push(
+    opts.aborted
+      ? `${opts.sender} stopped your turn. Do not resume that work unless told to.`
+      : `${opts.sender} interrupted you.`,
+  );
+  if (opts.dropped.length > 0) {
+    const list = opts.dropped
+      .map((d) => `${d.sender_name} (${d.msg_id})`)
+      .join(", ");
+    lines.push(
+      `Dropped ${opts.dropped.length} queued coms message(s) unread: ${list}. They are stale; ask the sender if one still matters.`,
+    );
+  }
+  if (opts.prompt) {
+    lines.push("");
+    lines.push(opts.prompt);
+  } else {
+    lines.push("Wait for new instructions.");
+  }
+  return lines.join("\n");
+}
+
 // ━━ Helpers ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-function ulid(): string {
+export function ulid(): string {
   const time = Date.now();
   const rand = crypto.randomBytes(10);
   let timeStr = "";
@@ -237,11 +366,19 @@ function hexFg(hex: string, s: string): string {
   return `\x1b[38;2;${r};${g};${b}m${s}\x1b[39m`;
 }
 
-function isValidHex(hex: string): boolean {
+export function isValidHex(hex: string): boolean {
   return /^#[0-9a-fA-F]{6}$/.test(hex);
 }
 
-function fallbackColor(sessionId: string): string {
+/** 1234 -> "1.2k", 1_050_000 -> "1.0M". Used for the context token label. */
+export function compactTokens(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "?";
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
+  return `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+export function fallbackColor(sessionId: string): string {
   const h = crypto
     .createHash("sha256")
     .update(sessionId)
@@ -250,7 +387,7 @@ function fallbackColor(sessionId: string): string {
   return FALLBACK_PALETTE[Number(BigInt("0x" + h)) % FALLBACK_PALETTE.length];
 }
 
-function parseFrontmatter(raw: string): {
+export function parseFrontmatter(raw: string): {
   name?: string;
   description?: string;
   color?: string;
@@ -293,7 +430,32 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function abbreviateModel(model: string, maxLen = 20): string {
+// Milliseconds since the agent's last turn ended, or null when that is unknown
+// (a peer running an older coms build that never writes the field) or
+// meaningless (the agent is mid-turn, so it is not idle at all). Returning null
+// rather than 0 keeps "unknown" and "just finished" distinguishable, so a caller
+// never mistakes a silent older peer for a fresh one.
+export function idleMsSince(
+  lastTurnEndAt: string | null | undefined,
+  running: boolean,
+): number | null {
+  if (running) return null;
+  if (!lastTurnEndAt) return null;
+  const t = Date.parse(lastTurnEndAt);
+  if (!Number.isFinite(t)) return null;
+  return Math.max(0, Date.now() - t);
+}
+
+// Compact idle rendering for LLM consumption: this is re-read on every poll, so
+// it stays short and unit-suffixed rather than spelling out durations.
+export function formatIdle(ms: number | null): string {
+  if (ms == null) return "?";
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
+  if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`;
+  return `${(ms / 3_600_000).toFixed(1)}h`;
+}
+
+export function abbreviateModel(model: string, maxLen = 20): string {
   let m = model || "";
   // Strip vendor prefixes that add noise (us., eu., ap. routing prefixes + anthropic/openai/meta etc.)
   m = m.replace(/^(us|eu|ap)\./, "");
@@ -345,7 +507,7 @@ function registryFilePath(project: string, name: string): string {
   return path.join(projectAgentsDir(project), `${name}.json`);
 }
 
-function writeRegistryAtomic(entry: RegistryEntry, project: string): string {
+export function writeRegistryAtomic(entry: RegistryEntry, project: string): string {
   const dir = projectAgentsDir(project);
   fs.mkdirSync(dir, { recursive: true });
   const final = registryFilePath(project, entry.name);
@@ -355,7 +517,7 @@ function writeRegistryAtomic(entry: RegistryEntry, project: string): string {
   return final;
 }
 
-function readAllRegistryEntries(project: string): RegistryEntry[] {
+export function readAllRegistryEntries(project: string): RegistryEntry[] {
   const dir = projectAgentsDir(project);
   if (!fs.existsSync(dir)) return [];
   const out: RegistryEntry[] = [];
@@ -380,7 +542,7 @@ function readAllRegistryEntries(project: string): RegistryEntry[] {
   return out;
 }
 
-function readAllRegistryEntriesAcrossProjects(): RegistryEntry[] {
+export function readAllRegistryEntriesAcrossProjects(): RegistryEntry[] {
   const root = path.join(COMS_DIR, "projects");
   let projects: string[];
   try {
@@ -400,7 +562,7 @@ function readAllRegistryEntriesAcrossProjects(): RegistryEntry[] {
   return out;
 }
 
-function removeRegistryEntry(project: string, name: string): void {
+export function removeRegistryEntry(project: string, name: string): void {
   try {
     fs.unlinkSync(registryFilePath(project, name));
   } catch {
@@ -408,7 +570,7 @@ function removeRegistryEntry(project: string, name: string): void {
   }
 }
 
-function pruneDeadEntries(project: string): RegistryEntry[] {
+export function pruneDeadEntries(project: string): RegistryEntry[] {
   const entries = readAllRegistryEntries(project);
   const live: RegistryEntry[] = [];
   for (const entry of entries) {
@@ -427,7 +589,7 @@ function pruneDeadEntries(project: string): RegistryEntry[] {
   return live;
 }
 
-function resolveUniqueName(project: string, desiredName: string): string {
+export function resolveUniqueName(project: string, desiredName: string): string {
   // Returns a name that doesn't collide with any LIVE registered agent.
   // pruneDeadEntries auto-removes ESRCH entries; we only care about live ones.
   const liveEntries = pruneDeadEntries(project);
@@ -438,7 +600,7 @@ function resolveUniqueName(project: string, desiredName: string): string {
   return `${desiredName}${n}`;
 }
 
-function pruneDeadEntriesAllProjects(): RegistryEntry[] {
+export function pruneDeadEntriesAllProjects(): RegistryEntry[] {
   const root = path.join(COMS_DIR, "projects");
   let projects: string[];
   try {
@@ -458,12 +620,28 @@ function pruneDeadEntriesAllProjects(): RegistryEntry[] {
   return out;
 }
 
-function keepaliveTouch(file: string): void {
+// Respawn: the outgoing session skips registry removal (its entry must survive
+// the shutdown/start gap), so on session_start the previous entry is still on
+// disk and shares our pid. Prune pid-owned entries before name resolution or we
+// collide with our own past self. Safe because a pid identifies exactly one
+// process: entries matching ours are stale copies of us, never live peers.
+export function pruneEntriesOwnedByPid(pid: number): void {
+  const root = path.join(COMS_DIR, "projects");
+  let projects: string[];
   try {
-    const now = new Date();
-    fs.utimesSync(file, now, now);
+    projects = fs.readdirSync(root);
   } catch {
-    // best-effort
+    return;
+  }
+  for (const p of projects) {
+    try {
+      if (!fs.statSync(path.join(root, p)).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    for (const entry of readAllRegistryEntries(p)) {
+      if (entry.pid === pid) removeRegistryEntry(p, entry.name);
+    }
   }
 }
 
@@ -560,7 +738,7 @@ function readOneLine(socket: net.Socket): Promise<string> {
   });
 }
 
-function sendEnvelope(
+export function sendEnvelope(
   endpoint: string,
   envelope:
     | Envelope
@@ -573,6 +751,7 @@ function sendEnvelope(
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       try {
         sock.destroy();
       } catch {
@@ -580,6 +759,17 @@ function sendEnvelope(
       }
       reject(err);
     };
+    // A peer that accepts the connection but never acks would otherwise hang
+    // the calling tool forever (e.g. coms_request_respawn to a wedged agent).
+    const timer = setTimeout(
+      () => fail(new Error(`coms: no ack from peer within ${SEND_TIMEOUT_MS}ms`)),
+      SEND_TIMEOUT_MS,
+    );
+    try {
+      (timer as any).unref?.();
+    } catch {
+      /* ignore */
+    }
     sock.once("error", fail);
     sock.once("connect", async () => {
       try {
@@ -593,6 +783,7 @@ function sendEnvelope(
         }
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         if (parsed && parsed.type === "nack") {
           reject(new Error(parsed.error || "nack"));
         } else {
@@ -605,38 +796,49 @@ function sendEnvelope(
   });
 }
 
-// ━━ System-prompt frontmatter scan ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// ━━ Role file discovery ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-function findSystemPromptPath(argv: string[]): string | null {
-  // Prefer --system-prompt (overwrite). Fall back to --append-system-prompt.
-  // These flags are pi-builtin (not extension-registered) so we still scan
-  // argv directly. First match wins per preference order.
+export function findRoleFilePath(argv: string[]): string | null {
+  // --role is the supported way in: coms owns the file end to end, reads the
+  // frontmatter for identity, and injects the body itself at the TAIL of the
+  // system prompt (see buildComsPrompt). --system-prompt and
+  // --append-system-prompt are kept as a fallback for older launchers, but they
+  // put the role text in the MIDDLE of the prompt, where everything pi appends
+  // afterwards (AGENTS.md, skills, cwd) outranks it by recency.
   const scan = (flag: string): string | null => {
     for (let i = 0; i < argv.length; i++) {
-      if (argv[i] === flag && i + 1 < argv.length) {
-        const candidate = argv[i + 1];
-        if (candidate.endsWith(".md")) {
-          try {
-            if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-              return candidate;
-            }
-          } catch {
-            // fall through
-          }
+      const hit =
+        argv[i] === flag && i + 1 < argv.length
+          ? argv[i + 1]
+          : argv[i].startsWith(`${flag}=`)
+            ? argv[i].slice(flag.length + 1)
+            : null;
+      if (hit && hit.endsWith(".md")) {
+        try {
+          if (fs.existsSync(hit) && fs.statSync(hit).isFile()) return hit;
+        } catch {
+          // fall through
         }
       }
     }
     return null;
   };
-  return scan("--system-prompt") ?? scan("--append-system-prompt");
+  return (
+    scan("--role") ?? scan("--system-prompt") ?? scan("--append-system-prompt")
+  );
 }
 
-function readFrontmatterFromArgv(argv: string[]): {
+/** True when the role file arrived via --role, so coms owns injecting its body. */
+export function roleFileIsComsOwned(argv: string[]): boolean {
+  return argv.some((a) => a === "--role" || a.startsWith("--role="));
+}
+
+export function readFrontmatterFromArgv(argv: string[]): {
   name?: string;
   description?: string;
   color?: string;
 } {
-  const p = findSystemPromptPath(argv);
+  const p = findRoleFilePath(argv);
   if (!p) return {};
   try {
     const raw = fs.readFileSync(p, "utf-8");
@@ -647,9 +849,187 @@ function readFrontmatterFromArgv(argv: string[]): {
   }
 }
 
+/**
+ * Folders holding the shipped `_common.md`, in lookup order: PI_COMS_REPO (the
+ * same override the justfile honours), then the package this file ships in.
+ * A local role (project or user roles dir) without its own `_common.md` falls
+ * back to these.
+ */
+export function sharedRoleDirs(): string[] {
+  const dirs: string[] = [];
+  const repo = (process.env.PI_COMS_REPO ?? "").trim();
+  if (repo) dirs.push(path.join(repo, "roles"));
+  try {
+    dirs.push(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "roles"));
+  } catch {
+    /* not a file URL: only the env override applies */
+  }
+  return dirs;
+}
+
+/**
+ * Role identity + shared team rules, read once at session start.
+ *
+ * `_common.md` is looked up next to the role file, else in `fallbackDirs` (the
+ * shipped roles/), rather than passed as a second --append-system-prompt: two
+ * appends land the style rule mid-prompt and split it across two blocks, and pi
+ * joins them ahead of the AGENTS.md context files that repeat the same rule in
+ * different words.
+ */
+export function readRoleParts(
+  argv: string[],
+  fallbackDirs: string[] = sharedRoleDirs(),
+): { body: string; common: string } {
+  const p = findRoleFilePath(argv);
+  if (!p || !roleFileIsComsOwned(argv)) return { body: "", common: "" };
+  let body = "";
+  let common = "";
+  try {
+    body = parseFrontmatter(fs.readFileSync(p, "utf-8")).body.trim();
+  } catch {
+    /* role file unreadable — fall back to hygiene-only prompt */
+  }
+  try {
+    const candidates = [path.dirname(p), ...fallbackDirs].map((d) =>
+      path.join(d, "_common.md"),
+    );
+    const found = candidates.find((c) => fs.existsSync(c));
+    if (found) {
+      common = parseFrontmatter(fs.readFileSync(found, "utf-8")).body.trim();
+    }
+  } catch {
+    /* no shared rules — role body alone is still valid */
+  }
+  return { body, common };
+}
+
+/**
+ * The shipped (or overridden) shared rules, for a session that was launched
+ * WITHOUT a role file. `readRoleParts` returns nothing when no role is passed,
+ * so a bare peer used to get header + hygiene only.
+ *
+ * The register and the hard rules travel with the extension, not with the role
+ * file: that is what lets one copy live here instead of being restated in every
+ * agent's global prompt. Cheap enough to do once per session.
+ */
+export function readSharedCommon(
+  dirs: string[] = sharedRoleDirs(),
+): string {
+  const found = dirs
+    .map((d) => path.join(d, "_common.md"))
+    .find((c) => fs.existsSync(c));
+  if (!found) return "";
+  try {
+    return parseFrontmatter(fs.readFileSync(found, "utf-8")).body.trim();
+  } catch {
+    return "";
+  }
+}
+
+// ━━ The coms prompt, assembled ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//
+// ORDER IS LOAD-BEARING, and it is the whole reason this is assembled in one
+// place. What the model reads last is what it obeys. So the block runs
+// identity -> role -> how this session is managed -> shared rules, and
+// `_common.md` is written with its non-negotiables (secrets, data locality,
+// the truth rules for talking to peers) at the END. The old order buried them
+// mid-block, behind a 665-char section on reporting, while the longest and
+// least-critical text got the recency slot.
+
+/** The role-conditional hygiene section. Orchestrators recycle peers, the rest
+ *  get recycled, so the two need different advice. */
+export function assembleSessionHygiene(opts: {
+  cacheTtlMin: number;
+  isOrchestrator: boolean;
+}): string {
+  const lines = [
+    "## Session hygiene",
+    "",
+    "- One task per session. Do not carry a session into an unrelated task.",
+    `- The prompt cache TTL is ${opts.cacheTtlMin} minutes. A session idle longer is cold already, so respawning it loses nothing.`,
+    "- Respawn while IDLE, never as the first act of a turn: a landed prompt costs a full reheat. Finish the turn, then respawn.",
+  ];
+  if (opts.isOrchestrator) {
+    lines.push(
+      "- Watch peer idle time in coms_list and cold-respawn stale peers between tasks. Busy peers are skipped, and it costs them no turn.",
+    );
+  } else {
+    lines.push(
+      "- Finish or hand off in-flight work first. Never respawn mid-edit or holding unreported work.",
+      "- Respawn warm to hand work back or carry on: the fresh session acts at once. cold:true only parks you for another agent to wake.",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** The whole tail block. Pure, so tests/coms-core.mjs can assert the order and
+the size budget without booting a session. */
+export function assembleComsPrompt(parts: {
+  name: string;
+  role: string;
+  common: string;
+  hygiene: string;
+}): string {
+  const sections = [
+    "# You are a coms agent",
+    "",
+    `You are \`${parts.name}\`. These rules win over anything above them in this`,
+    "prompt, including the tool guidelines and the project context files. Those",
+    "say how to call a tool, not how to write.",
+  ];
+  if (parts.role) sections.push("", "## Your role", "", parts.role);
+  sections.push("", parts.hygiene);
+  if (parts.common) sections.push("", parts.common);
+  return sections.join("\n");
+}
+
+// ━━ Pool widget keys ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Only the C-x leader is coms's: C-x arms it, and the next key runs one
+// leader binding (h toggles the widget). Every other key reaches pi.
+// Exported so the tests can drive the decision without a TUI.
+
+export type PoolKeyAction =
+  | { kind: "leader_enter" }
+  | { kind: "leader_key"; data: string; escape: boolean };
+
+/** Decide what one editor key does for the pool widget. null = pass through. */
+export function poolKeyAction(
+  data: string,
+  state: { leader: boolean },
+): PoolKeyAction | null {
+  if (state.leader) {
+    return { kind: "leader_key", data, escape: matchesKey(data, Key.escape) };
+  }
+  if (matchesKey(data, Key.ctrl("x"))) return { kind: "leader_enter" };
+  return null;
+}
+
+// ━━ Role tools ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/**
+ * Role tools the launcher asked for that this machine does not have.
+ * `requested` is PI_COMS_REQUESTED_TOOLS from scripts/role-launch (a comma
+ * list). pi drops unknown names from --tools without a word, so without this a
+ * missing tool is a silent gap. Globs (mcp__x__*) are skipped: an MCP server
+ * may still be connecting.
+ */
+export function missingTools(requested: string, installed: string[]): string[] {
+  const have = new Set(installed);
+  return requested
+    .split(",")
+    .map((t) => t.trim())
+    .filter((t) => t !== "" && t !== "none" && !t.includes("*") && !have.has(t));
+}
+
 // ━━ Default export ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 export default function (pi: ExtensionAPI) {
+  // Read once and drop it, so a pi started from this peer's shell does not
+  // inherit a list that was meant for this peer.
+  const requestedTools = process.env.PI_COMS_REQUESTED_TOOLS ?? "";
+  delete process.env.PI_COMS_REQUESTED_TOOLS;
+  let toolsChecked = false;
+  let migrationChecked = false;
   // ━━ Register identity CLI flags so pi's parser accepts them. ━━━━━━━━━
   // Without these, pi 0.73+ rejects the invocation with "Unknown options:
   // --cname, --project, ..." before this extension's hooks ever fire.
@@ -657,6 +1037,12 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("cname", {
     description:
       "Override coms agent name (otherwise from frontmatter or auto-generated). Distinct from pi's own --name, which the harness owns and resumes.",
+    type: "string",
+    default: undefined,
+  });
+  pi.registerFlag("role", {
+    description:
+      "Path to a role .md file. coms reads identity from its frontmatter and injects its body (plus a sibling _common.md) at the END of the system prompt. Prefer this over --append-system-prompt, which lands the role text mid-prompt.",
     type: "string",
     default: undefined,
   });
@@ -695,26 +1081,9 @@ export default function (pi: ExtensionAPI) {
     cwd: string;
     model: string;
     endpoint: string;
+    started_at: string;
     registryFiles: string[];
-    tmux_session?: string;
-    tmux_window?: string;
-    tmux_pane?: string;
   } | null = null;
-
-  // Register once at extension-init level (not inside session_start) so it
-  // doesn't stack on reloads. Reads `identity` at exit time — always current
-  // because identity is a mutable let in this closure.
-  // Covers every exit path including Pi's emergencyTerminalExit → process.exit(129)
-  // (dead pty on kill-pane / kill-window), which skips session_shutdown entirely.
-  process.on("exit", () => {
-    if (identity) {
-      try {
-        spawnSync("tmux", ["kill-session", "-t", `${identity.name}-subs`]);
-      } catch {
-        /* ignore */
-      }
-    }
-  });
 
   const peerCards: Map<string, AgentCard & { staleCount: number }> = new Map();
   // Session ID of our parent agent — set on first incoming tree_ping.
@@ -728,14 +1097,38 @@ export default function (pi: ExtensionAPI) {
   let currentCtx: ExtensionContext | null = null;
   let currentInbound: InboundContext | null = null;
   let firstTurnDone = false;
-  let selectedIndex = -1;
   let widgetVisible = true;
   let agentRunning = false;
   let agentBlocked = false;
+  // Coms messages that arrived while busy, oldest first. Pumped one per
+  // settle on agent_settled; coms_interrupt empties it. See InboxItem.
+  const inbox: InboxItem[] = [];
+  // When this agent's last turn ended. null until the first turn completes, so a
+  // fresh or cold-respawned session reports as fully idle rather than busy.
+  let lastTurnEndAt: string | null = null;
   let spinnerFrame = 0;
   let spinnerTimer: NodeJS.Timeout | null = null;
   const host = getEditorHost();
   let leaderActive = false;
+  // Set by the /coms-respawn command before ctx.newSession; read by
+  // cleanShutdown to broadcast a respawning status and skip registry removal.
+  let respawning = false;
+  // Stash between the coms_respawn tool and the /coms-respawn command it queues.
+  // `cold` selects the turn-free path: seed the note as stored context and send
+  // no prompt, so the fresh session idles at zero API cost until real work
+  // arrives. Warm (the default) fires a kickoff turn to continue immediately.
+  let pendingRespawn: {
+    note?: string;
+    conversation_id?: string;
+    cold?: boolean;
+  } | null = null;
+  // True while a /coms-respawn follow-up is queued but not yet consumed, so a
+  // second coms_respawn call in the same session updates the note instead of
+  // stacking a duplicate respawn.
+  let respawnFollowUpQueued = false;
+  // Thread id from the most recent inbound respawn_request, so a respawn that
+  // answers a peer's request can carry the conversation id into the kickoff.
+  let lastRespawnRequestConversationId: string | null = null;
 
   // All pools this agent is registered in and reads from.
   // Always includes identity.project (own-name pool); extraProjects adds named pools.
@@ -763,9 +1156,17 @@ export default function (pi: ExtensionAPI) {
   }
 
   // Phase A stub handlers — each just acks valid envelopes. Phase B replaces these.
-  function ackOk(socket: net.Socket, msg_id: string): void {
+  // extra rides along in the ack so a caller can distinguish "queued" from a
+  // guardrail skip without a second round trip.
+  function ackOk(
+    socket: net.Socket,
+    msg_id: string,
+    extra?: Record<string, unknown>,
+  ): void {
     try {
-      socket.write(JSON.stringify({ type: "ack", msg_id }) + "\n");
+      socket.write(
+        JSON.stringify({ type: "ack", msg_id, ...(extra ?? {}) }) + "\n",
+      );
     } catch {
       // ignore
     }
@@ -789,6 +1190,56 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  // True when a new run can start right now. ctx.isIdle() flips to false
+  // synchronously inside pi.sendMessage(triggerTurn), so two inbounds in a
+  // row cannot both start a run.
+  function canDeliverNow(): boolean {
+    if (agentRunning || respawning) return false;
+    try {
+      return currentCtx ? currentCtx.isIdle() : true;
+    } catch {
+      return true;
+    }
+  }
+
+  // Start a turn with one inbox item. hops rides in details so agent_start
+  // can arm currentInbound for hop-count inheritance. deliverAs followUp is a
+  // safety net only: if pi turns out to be busy after all, pi queues it.
+  function deliverInbound(item: InboxItem): void {
+    pi.sendMessage(
+      {
+        customType: "coms-inbound",
+        content: item.content,
+        display: true,
+        details: {
+          msg_id: item.msg_id,
+          hops: item.hops,
+          sender_name: item.sender_name,
+        },
+      },
+      { deliverAs: "followUp", triggerTurn: true },
+    );
+  }
+
+  // Deliver now when idle, else hold in the inbox until the agent settles.
+  function enqueueInbound(item: InboxItem): void {
+    if (inbox.length === 0 && canDeliverNow()) {
+      deliverInbound(item);
+      return;
+    }
+    inbox.push(item);
+  }
+
+  function pumpInbox(): void {
+    if (inbox.length === 0 || !canDeliverNow()) return;
+    const next = inbox.shift()!;
+    try {
+      deliverInbound(next);
+    } catch {
+      inbox.unshift(next);
+    }
+  }
+
   function handlePrompt(socket: net.Socket, env: PromptEnvelope): void {
     // 1. Hop limit check
     if (typeof env.hops !== "number" || env.hops >= MAX_HOPS) {
@@ -796,22 +1247,13 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    // Steer the receiver immediately. hops is stored in details so agent_start
-    // can arm currentInbound for hop-count inheritance.
     try {
-      pi.sendMessage(
-        {
-          customType: "coms-inbound",
-          content: `[coms · from ${env.sender_name} · reply via coms_send target="${env.sender_name}" if needed]\n\n${env.prompt}`,
-          display: true,
-          details: {
-            msg_id: env.msg_id,
-            hops: env.hops,
-            sender_name: env.sender_name,
-          },
-        },
-        { deliverAs: "followUp", triggerTurn: true },
-      );
+      enqueueInbound({
+        msg_id: env.msg_id,
+        hops: env.hops,
+        sender_name: env.sender_name,
+        content: `[coms · from ${env.sender_name} · reply via coms_send target="${env.sender_name}" if needed]\n\n${env.prompt}`,
+      });
     } catch (err) {
       nack(socket, env.msg_id, "internal error");
       return;
@@ -824,6 +1266,199 @@ export default function (pi: ExtensionAPI) {
         msg_id: env.msg_id,
         sender: env.sender_name,
         hops: env.hops,
+      });
+    } catch {
+      // best-effort
+    }
+  }
+
+  function handleRespawnRequest(
+    socket: net.Socket,
+    env: RespawnRequestEnvelope,
+  ): void {
+    // 1. Hop limit check
+    if (typeof env.hops !== "number" || env.hops >= MAX_HOPS) {
+      nack(socket, env.msg_id, "hops exceeded");
+      return;
+    }
+
+    // Stash the conversation thread so coms_respawn can carry it into the
+    // fresh session's kickoff.
+    lastRespawnRequestConversationId = env.conversation_id ?? null;
+
+    // The receiver decides. Message-not-command: nothing is forced — the
+    // target agent chooses whether to call coms_respawn.
+    try {
+      enqueueInbound({
+        msg_id: env.msg_id,
+        hops: env.hops,
+        sender_name: env.sender_name,
+        content: `[coms · from ${env.sender_name}]\n\nPeer ${env.sender_name} requests that you respawn.${env.reason ? ` Reason: ${env.reason}` : ""} If you agree, call coms_respawn with a note.`,
+      });
+    } catch (err) {
+      nack(socket, env.msg_id, "internal error");
+      return;
+    }
+
+    ackOk(socket, env.msg_id);
+    try {
+      pi.appendEntry("coms-log", {
+        event: "inbound_respawn_request",
+        msg_id: env.msg_id,
+        sender: env.sender_name,
+        hops: env.hops,
+      });
+    } catch {
+      // best-effort
+    }
+  }
+
+  // Cold respawn: execute, do not ask. The sender has already decided; waking
+  // the LLM to confirm would re-send the entire stale context at full uncached
+  // price only to discard it, which is exactly the cost this path exists to
+  // avoid. So no message is delivered and no turn is triggered: we queue the
+  // /coms-respawn command with cold semantics and ack the result.
+  function handleRespawnCold(
+    socket: net.Socket,
+    env: RespawnColdEnvelope,
+  ): void {
+    if (typeof env.hops !== "number" || env.hops >= MAX_HOPS) {
+      nack(socket, env.msg_id, "hops exceeded");
+      return;
+    }
+
+    // Guardrail: work in flight must never be discarded. A busy or blocked peer
+    // is a clean no-op, not an error, so the caller can poll a pool and act on
+    // whoever is idle without special-casing the rest.
+    const effective = recomputeEffective();
+    if (effective.running || agentRunning) {
+      ackOk(socket, env.msg_id, { skipped: "running" });
+      return;
+    }
+    if (effective.blocked) {
+      ackOk(socket, env.msg_id, { skipped: "blocked" });
+      return;
+    }
+    // An already-queued respawn would otherwise stack a second replacement.
+    if (respawnFollowUpQueued || pendingRespawn) {
+      ackOk(socket, env.msg_id, { skipped: "already_queued" });
+      return;
+    }
+
+    pendingRespawn = {
+      note: env.note ?? undefined,
+      conversation_id: env.conversation_id ?? undefined,
+      cold: true,
+    };
+
+    // expandPromptTemplates routes this to the registered command handler
+    // instead of the model, so the queued message is consumed by /coms-respawn
+    // and never becomes an LLM request. followUp (not steer) so it lands only
+    // once the peer is settled; since the peer is idle by the guardrail above,
+    // that is immediately, and no turn is triggered because pi dispatches the
+    // extension command during expansion rather than prompting the model.
+    try {
+      pi.sendUserMessage("/coms-respawn", {
+        deliverAs: "followUp",
+        expandPromptTemplates: true,
+      });
+      respawnFollowUpQueued = true;
+    } catch (err) {
+      pendingRespawn = null;
+      nack(socket, env.msg_id, "internal error");
+      return;
+    }
+
+    ackOk(socket, env.msg_id, { queued: true });
+    try {
+      pi.appendEntry("coms-log", {
+        event: "inbound_respawn_cold",
+        msg_id: env.msg_id,
+        sender: env.sender_name,
+        hops: env.hops,
+      });
+    } catch {
+      // best-effort
+    }
+  }
+
+  // Interrupt: stop the current turn, drop the inbox, deliver one fresh prompt.
+  // The sender decides, like respawn_cold. One exception protects the human: a
+  // blocked agent (waiting on a dialog the human may be answering) is not
+  // aborted. Its inbox is still dropped and the notice runs once it settles.
+  function handleInterrupt(socket: net.Socket, env: InterruptEnvelope): void {
+    if (typeof env.hops !== "number" || env.hops >= MAX_HOPS) {
+      nack(socket, env.msg_id, "hops exceeded");
+      return;
+    }
+
+    const dropped = inbox.splice(0, inbox.length);
+    const busy = !canDeliverNow();
+    let aborted = false;
+    if (busy && !agentBlocked && !respawning && currentCtx) {
+      try {
+        currentCtx.abort();
+        aborted = true;
+      } catch {
+        /* fall through: the notice still runs once the turn ends */
+      }
+    }
+
+    const prompt =
+      typeof env.prompt === "string" && env.prompt.trim() ? env.prompt : null;
+    const content = formatInterruptNotice({
+      sender: env.sender_name,
+      prompt,
+      aborted,
+      dropped,
+    });
+
+    try {
+      if (prompt) {
+        // Front of the (now empty) inbox. Delivered at once when idle, else
+        // by pumpInbox on agent_settled after the abort lands.
+        inbox.unshift({
+          msg_id: env.msg_id,
+          hops: env.hops,
+          sender_name: env.sender_name,
+          content,
+        });
+        pumpInbox();
+      } else {
+        // No new work: record the notice without starting a turn. While a
+        // turn is still winding down, pi appends it after that turn ends.
+        pi.sendMessage(
+          {
+            customType: "coms-inbound",
+            content,
+            display: true,
+            details: {
+              msg_id: env.msg_id,
+              hops: env.hops,
+              sender_name: env.sender_name,
+            },
+          },
+          { triggerTurn: false },
+        );
+      }
+    } catch {
+      nack(socket, env.msg_id, "internal error");
+      return;
+    }
+
+    ackOk(socket, env.msg_id, {
+      aborted,
+      dropped: dropped.length,
+      blocked: busy && agentBlocked ? true : undefined,
+    });
+    try {
+      pi.appendEntry("coms-log", {
+        event: "inbound_interrupt",
+        msg_id: env.msg_id,
+        sender: env.sender_name,
+        hops: env.hops,
+        aborted,
+        dropped: dropped.map((d) => d.msg_id),
       });
     } catch {
       // best-effort
@@ -843,6 +1478,9 @@ export default function (pi: ExtensionAPI) {
       context_used_pct: pct,
       is_running: effective.running,
       is_blocked: effective.blocked || undefined,
+      // Live idle marker: lets the asker compute idle time from the peer itself
+      // instead of the registry snapshot, which only refreshes on keepalive.
+      last_turn_end_at: lastTurnEndAt,
     };
     const pong: Pong = { type: "pong", msg_id: env.msg_id, agent_card: card };
     try {
@@ -903,6 +1541,7 @@ export default function (pi: ExtensionAPI) {
               false,
               undefined,
               true,
+              false,
               relayDepth,
             );
           }
@@ -961,6 +1600,7 @@ export default function (pi: ExtensionAPI) {
       }
       existing.is_running = msg.is_running;
       existing.is_blocked = msg.is_blocked ?? false;
+      (existing as any).respawning = msg.respawning === true;
       (existing as any).lastSeenAt = Date.now();
       updateSpinnerTimer();
       host.requestRender();
@@ -977,6 +1617,7 @@ export default function (pi: ExtensionAPI) {
         context_used_pct: cardData.context_used_pct ?? null,
         is_running: msg.is_running ?? false,
         is_blocked: msg.is_blocked ?? false,
+        respawning: msg.respawning === true,
         staleCount: 0,
         lastSeenAt: Date.now(),
       } as any);
@@ -1012,6 +1653,7 @@ export default function (pi: ExtensionAPI) {
         msg.is_running,
         msg.is_blocked,
         false,
+        msg.respawning === true,
         relayDepth,
       );
     }
@@ -1044,6 +1686,7 @@ export default function (pi: ExtensionAPI) {
     isRunning: boolean,
     isBlocked: boolean | undefined,
     closing: boolean,
+    respawning: boolean,
     relayDepth: number,
   ): Promise<void> {
     if (!identity || relayDepth >= MAX_RELAY_DEPTH) return Promise.resolve();
@@ -1054,6 +1697,7 @@ export default function (pi: ExtensionAPI) {
         is_running: isRunning,
         is_blocked: isBlocked || undefined,
         closing: closing || undefined,
+        respawning: respawning || undefined,
         sender_session: identity.session_id,
         origin_session: originSid,
         origin_card: originCard,
@@ -1139,28 +1783,15 @@ export default function (pi: ExtensionAPI) {
   function broadcastStatus(
     is_running: boolean,
     closing = false,
+    respawning = false,
   ): Promise<void> {
     if (!identity) return Promise.resolve();
     const entries = readAllDisplayEntries();
     // Broadcast effective (cascaded) status so the parent sees the subtree state.
-    const effective = closing
-      ? { running: false, blocked: false }
-      : recomputeEffective();
-    // Surface state to the tmux pane so agent-picker can show running/idle/blocked.
-    const pane = process.env.TMUX_PANE;
-    if (pane) {
-      const paneState = effective.blocked
-        ? "blocked"
-        : effective.running
-          ? "running"
-          : "idle";
-      try {
-        spawnSync("tmux", ["set-option", "-p", "-t", pane, "@agent_state", paneState]);
-        spawnSync("tmux", ["set-option", "-p", "-t", pane, "@agent_state_changed", String(Math.floor(Date.now() / 1000))]);
-      } catch {
-        /* best-effort */
-      }
-    }
+    const effective =
+      closing || respawning
+        ? { running: false, blocked: false }
+        : recomputeEffective();
     const ctx = currentCtx;
     const selfCard: AgentCard = {
       name: identity.name,
@@ -1177,6 +1808,7 @@ export default function (pi: ExtensionAPI) {
         is_running: effective.running,
         is_blocked: effective.blocked || undefined,
         closing: closing || undefined,
+        respawning: respawning || undefined,
         sender_session: identity.session_id,
         origin_session: identity.session_id,
         origin_card: selfCard,
@@ -1212,7 +1844,10 @@ export default function (pi: ExtensionAPI) {
 
   function updateSpinnerTimer(): void {
     const anyRunning =
-      agentRunning || [...peerCards.values()].some((c) => c.is_running);
+      agentRunning ||
+      [...peerCards.values()].some(
+        (c) => c.is_running || (c as any).respawning === true,
+      );
     if (anyRunning && !spinnerTimer) {
       spinnerTimer = setInterval(() => {
         spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
@@ -1286,8 +1921,14 @@ export default function (pi: ExtensionAPI) {
           handlePing(socket, parsed as PingEnvelope);
         } else if (parsed.type === "tree_ping") {
           void handleTreePing(socket, parsed as TreePingEnvelope);
+        } else if (parsed.type === "respawn_request") {
+          handleRespawnRequest(socket, parsed as RespawnRequestEnvelope);
+        } else if (parsed.type === "respawn_cold") {
+          handleRespawnCold(socket, parsed as RespawnColdEnvelope);
+        } else if (parsed.type === "interrupt") {
+          handleInterrupt(socket, parsed as InterruptEnvelope);
         } else if (parsed.type === "status") {
-          handleStatus(socket, parsed as StatusMessage);
+          handleStatus(socket, parsed as unknown as StatusMessage);
         } else {
           nack(socket, parsed.msg_id, "unknown type");
         }
@@ -1310,6 +1951,43 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     currentCtx = ctx;
 
+    // Once per process: settings from before the roster existed get one hint
+    // until /coms-roles writes coms-roles.env. Nothing is edited here.
+    if (!migrationChecked && ctx.hasUI) {
+      migrationChecked = true;
+      try {
+        const note = migrationNotice(ctx.cwd || process.cwd());
+        if (note) ctx.ui.notify(note, "warning");
+      } catch {
+        /* a broken settings file must not block the session */
+      }
+    }
+
+    // Role peers always get codemode. With a --tools list it is in the core
+    // set already; a role without `tools:` loads every tool, but pi registers
+    // codemode inactive, so switch it on here.
+    if (findRoleFilePath(process.argv)) {
+      try {
+        const active = pi.getActiveTools();
+        const all = pi.getAllTools().map((t) => t.name);
+        if (all.includes("codemode") && !active.includes("codemode")) {
+          pi.setActiveTools([...active, "codemode"]);
+        }
+        if (!toolsChecked) {
+          toolsChecked = true;
+          const missing = missingTools(requestedTools, all);
+          if (missing.length > 0) {
+            ctx.ui?.notify?.(
+              `coms: ${missing.join(", ")} not installed here. Run /coms-roles to change this role's tools.`,
+              "warning",
+            );
+          }
+        }
+      } catch {
+        /* tool API unavailable: nothing to fix or report */
+      }
+    }
+
     // 1. Resolve identity from CLI flags > frontmatter > defaults.
     const flags = readCliFlags(pi);
     const fm = readFrontmatterFromArgv(process.argv);
@@ -1317,6 +1995,11 @@ export default function (pi: ExtensionAPI) {
       flags.project && flags.project !== "default" ? flags.project : null;
     const explicit = flags.explicit === true;
     const session_id = ulid();
+
+    // Respawn leaves our previous-session entry on disk (cleanShutdown skips
+    // removal). Same pid identifies it as ours; prune before name resolution
+    // or we collide with our own past self.
+    pruneEntriesOwnedByPid(process.pid);
 
     const liveNames = new Set(pruneDeadEntriesAllProjects().map((e) => e.name));
     const defaultName =
@@ -1343,29 +2026,6 @@ export default function (pi: ExtensionAPI) {
     const endpoint = makeEndpoint(session_id);
     const cwd = ctx.cwd || process.cwd();
     const model = ctx.model?.name ?? ctx.model?.id ?? "unknown";
-
-    // Detect tmux location — stored in registry so peers can navigate here.
-    let tmuxSession: string | undefined;
-    let tmuxWindow: string | undefined;
-    const tmuxPane = process.env.TMUX_PANE || undefined;
-    if (tmuxPane) {
-      try {
-        const rs = spawnSync(
-          "tmux",
-          ["display-message", "-p", "-t", tmuxPane, "#S"],
-          { encoding: "utf-8" },
-        );
-        const rw = spawnSync(
-          "tmux",
-          ["display-message", "-p", "-t", tmuxPane, "#W"],
-          { encoding: "utf-8" },
-        );
-        if (rs.status === 0) tmuxSession = rs.stdout.trim() || undefined;
-        if (rw.status === 0) tmuxWindow = rw.stdout.trim() || undefined;
-      } catch {
-        /* tmux unavailable */
-      }
-    }
 
     // 2. Ensure storage dirs exist.
     try {
@@ -1415,9 +2075,6 @@ export default function (pi: ExtensionAPI) {
       started_at: nowIso(),
       explicit,
       version: 1,
-      tmux_session: tmuxSession,
-      tmux_window: tmuxWindow,
-      tmux_pane: tmuxPane,
     };
     let registryFiles: string[];
     try {
@@ -1447,13 +2104,15 @@ export default function (pi: ExtensionAPI) {
       cwd,
       model,
       endpoint,
+      started_at: nowIso(),
       registryFiles,
-      tmux_session: tmuxSession,
-      tmux_window: tmuxWindow,
-      tmux_pane: tmuxPane,
     };
     includeExplicit = false;
     firstTurnDone = false;
+    respawning = false;
+    pendingRespawn = null;
+    respawnFollowUpQueued = false;
+    lastRespawnRequestConversationId = null;
     extraProjects = namedProject ? [namedProject] : [];
     // Expose identity so co-loaded extensions (subagent-widget etc.) can read it.
     process.env.PI_COMS_PROJECT = name;
@@ -1490,16 +2149,19 @@ export default function (pi: ExtensionAPI) {
         if (!identity || !currentCtx?.hasUI) return;
         const extra = extraProjects.filter((p) => p !== identity!.project);
         const suffix = extra.length > 0 ? ` [${extra.join(", ")}]` : "";
-        const base = `@${identity.name}${suffix}`;
+        const base = `${PEER_SIGIL}${identity.name}${suffix}`;
         try {
           currentCtx.ui.setStatus("coms", active ? `${base} [C-x]` : base);
         } catch {
           /* ignore */
         }
       };
-      const leaderBindings = new Map<string, () => void>([["h", toggleWidget]]);
+      const leaderBindings = new Map<string, () => void>([
+        ["h", toggleWidget],
+      ]);
 
-      // Bottom-left: working spinner. Bottom-right: @name ─ model ─ ctx%.
+      // Bottom-left: working spinner.
+      // Bottom-right: @name ─ model (provider) ─ thinking ─ used/window tokens.
       host.registerSegment({
         owner: "coms",
         zone: "bottom_left",
@@ -1515,21 +2177,39 @@ export default function (pi: ExtensionAPI) {
         owner: "coms",
         zone: "bottom_right",
         order: 0,
-        get: () => `@${agentLabel()}`,
+        get: () => `${PEER_SIGIL}${agentLabel()}`,
       });
       host.registerSegment({
         owner: "coms",
         zone: "bottom_right",
         order: 1,
-        get: () => ctx.model?.name ?? null,
+        get: () => {
+          const name = ctx.model?.name;
+          if (!name) return null;
+          const provider = ctx.model?.provider;
+          return provider ? `${name} (${provider})` : name;
+        },
       });
       host.registerSegment({
         owner: "coms",
         zone: "bottom_right",
         order: 2,
         get: () => {
-          const p = ctx.getContextUsage()?.percent;
-          return p != null ? `${Math.round(p)}%` : "?%";
+          if (!ctx.model?.reasoning) return null;
+          const level = ctx.thinkingLevel ?? "off";
+          return level === "off" ? null : level;
+        },
+      });
+      host.registerSegment({
+        owner: "coms",
+        zone: "bottom_right",
+        order: 3,
+        get: () => {
+          const usage = ctx.getContextUsage();
+          if (!usage) return null;
+          const used = usage.tokens != null ? compactTokens(usage.tokens) : "?";
+          const window = usage.contextWindow;
+          return window > 0 ? `${used}/${compactTokens(window)}` : used;
         },
       });
 
@@ -1542,74 +2222,41 @@ export default function (pi: ExtensionAPI) {
             : lines,
       });
 
-      // Pool navigation + C-x leader, replicated from the old ComsNavEditor.
+      // C-x leader, replicated from the old ComsNavEditor.
       host.registerKeyHandler({
         owner: "coms",
-        handle: (data, api) => {
-          if (leaderActive) {
-            leaderActive = false;
-            setLeaderStatus(false);
-            if (!matchesKey(data, Key.escape)) leaderBindings.get(data)?.();
-            host.requestRender();
-            return true;
-          }
-          if (matchesKey(data, Key.ctrl("x"))) {
+        handle: (data) => {
+          const action = poolKeyAction(data, { leader: leaderActive });
+          if (!action) return false;
+          if (action.kind === "leader_enter") {
             leaderActive = true;
             setLeaderStatus(true);
-            host.requestRender();
-            return true;
+          } else {
+            leaderActive = false;
+            setLeaderStatus(false);
+            if (!action.escape) leaderBindings.get(action.data)?.();
           }
-          // Let the autocomplete dropdown own C-n/C-p/enter/esc while open.
-          if (api.isShowingAutocomplete()) return false;
-          const rows = buildPoolRows().map((r) => r.name);
-          const sel = selectedIndex;
-          if (matchesKey(data, Key.ctrl("n"))) {
-            if (rows.length > 0) {
-              selectedIndex = sel >= rows.length - 1 ? -1 : sel + 1;
-              host.requestRender();
-            }
-            return true;
-          }
-          if (matchesKey(data, Key.ctrl("p"))) {
-            if (rows.length > 0) {
-              selectedIndex = sel === -1 ? rows.length - 1 : sel - 1;
-              host.requestRender();
-            }
-            return true;
-          }
-          if (matchesKey(data, Key.enter) && sel >= 0) {
-            const n = rows[sel];
-            if (n) navigateToAgent(n);
-            selectedIndex = -1;
-            host.requestRender();
-            return true;
-          }
-          if (matchesKey(data, Key.escape) && sel >= 0) {
-            selectedIndex = -1;
-            host.requestRender();
-            return true;
-          }
-          if (data === "x" && sel >= 0) {
-            const n = rows[sel];
-            if (n) closeAgent(n);
-            selectedIndex = -1;
-            host.requestRender();
-            return true;
-          }
-          return false;
+          host.requestRender();
+          return true;
         },
       });
 
-      ctx.ui.setStatus("coms", `@${name}${poolSuffix}`);
+      ctx.ui.setStatus("coms", `${PEER_SIGIL}${name}${poolSuffix}`);
 
-      // @-mention completion for peer agents across ALL pools.
-      // Layers on top of the built-in @ file provider: matches @<token>,
-      // merges live agent suggestions with file suggestions under the same prefix.
-      const AT_TOKEN = /(?:^|\s)@([^\s@]*)$/;
+      // %-mention completion for peer agents across ALL pools.
+      //
+      // Deliberately NOT layered on `@`: `@` belongs to pi's built-in path
+      // completion and hijacking it made short path tokens unusable (`@src`
+      // fuzzy-matched the agent `scribe` and won the pre-selection). `%` has no
+      // meaning in paths, globs, shells or markdown, so the two never collide.
+      //
+      // Only fires at line start or after whitespace, so `100%done` and URL
+      // escapes like `%20` stay quiet.
       ctx.ui.addAutocompleteProvider((current: AutocompleteProvider) => ({
+        triggerCharacters: [PEER_SIGIL],
         async getSuggestions(lines, cursorLine, cursorCol, options) {
           const line = lines[cursorLine] ?? "";
-          const m = line.slice(0, cursorCol).match(AT_TOKEN);
+          const m = line.slice(0, cursorCol).match(PEER_TOKEN);
           if (!m)
             return current.getSuggestions(
               lines,
@@ -1644,35 +2291,40 @@ export default function (pi: ExtensionAPI) {
               ? "~" + p.slice(home.length)
               : p;
             const parts = withTilde.split("/").filter(Boolean);
-            // Match tmux status style: keep leading + basename, collapse middle to "...".
+            // Keep leading + basename, collapse middle to "...".
             if (parts.length <= 3) return withTilde;
             return `${parts[0]}/${parts[1]}/.../${parts[parts.length - 1]}`;
           };
           const agentItems: AutocompleteItem[] = matched
             .slice(0, 20)
             .map((e) => ({
-              value: `@${e.name}`,
-              label: `@${e.name}`,
+              value: `${PEER_SIGIL}${e.name}`,
+              label: `${PEER_SIGIL}${e.name}`,
               description: `${relIcon(e.name)} ${prettyPath(e.cwd)}${e.purpose ? ` · ${e.purpose}` : ""}`,
             }));
 
-          const base = await current.getSuggestions(
-            lines,
-            cursorLine,
-            cursorCol,
-            options,
-          );
-          if (options.signal.aborted) return base;
-          if (base && base.prefix === `@${token}`) {
-            return {
-              prefix: base.prefix,
-              items: [...agentItems, ...base.items],
-            };
-          }
-          if (agentItems.length === 0) return base;
-          return { prefix: `@${token}`, items: agentItems };
+          if (options.signal.aborted || agentItems.length === 0) return null;
+          return { prefix: `${PEER_SIGIL}${token}`, items: agentItems };
         },
         applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+          // Own insertion for peer mentions: the built-in path logic would not
+          // append the trailing space, and it must never see a `%` prefix.
+          if (prefix.startsWith(PEER_SIGIL)) {
+            const currentLine = lines[cursorLine] ?? "";
+            const before = currentLine.slice(0, cursorCol - prefix.length);
+            const after = currentLine.slice(cursorCol);
+            // Add a separating space only if the text after the cursor does not
+            // already start with one, so completing mid-sentence does not
+            // produce "%oracle  about it".
+            const gap = /^\s/.test(after) ? "" : " ";
+            const nextLines = [...lines];
+            nextLines[cursorLine] = `${before}${item.value}${gap}${after}`;
+            return {
+              lines: nextLines,
+              cursorLine,
+              cursorCol: before.length + item.value.length + gap.length,
+            };
+          }
           return current.applyCompletion(
             lines,
             cursorLine,
@@ -1711,6 +2363,13 @@ export default function (pi: ExtensionAPI) {
     }
     keepaliveTimer = setInterval(() => {
       if (!identity) return;
+      // Safety net for the inbox: agent_settled normally pumps it, but a pi
+      // build without that event (or a missed one) must not strand messages.
+      try {
+        pumpInbox();
+      } catch {
+        /* ignore */
+      }
       try {
         const ctx = currentCtx;
         // Detect missing-registry BEFORE writing so the self_heal audit only
@@ -1727,14 +2386,13 @@ export default function (pi: ExtensionAPI) {
           pid: process.pid,
           endpoint: identity.endpoint,
           cwd: identity.cwd,
-          started_at: nowIso(),
+          started_at: identity.started_at,
           explicit: identity.explicit,
           version: 1,
           context_used_pct: Math.round(ctx?.getContextUsage()?.percent ?? 0),
           heartbeat_at: nowIso(),
-          tmux_session: identity.tmux_session,
-          tmux_window: identity.tmux_window,
-          tmux_pane: identity.tmux_pane,
+          is_running: agentRunning,
+          last_turn_end_at: lastTurnEndAt ?? undefined,
         };
         // Write to all pools on every keepalive tick.
         for (const p of allProjects()) writeRegistryAtomic(live, p);
@@ -1782,6 +2440,7 @@ export default function (pi: ExtensionAPI) {
       context_used_pct: pct,
       is_running: effective.running,
       is_blocked: effective.blocked || undefined,
+      last_turn_end_at: lastTurnEndAt,
     };
   }
 
@@ -2130,6 +2789,7 @@ export default function (pi: ExtensionAPI) {
     stale: boolean;
     running: boolean;
     blocked: boolean;
+    respawning: boolean;
     relationship: "parent" | "child" | "sibling" | "peer";
     depth: number; // 0=direct peer, 1=child, 2=grandchild, etc. — drives tree indentation
   }
@@ -2203,6 +2863,7 @@ export default function (pi: ExtensionAPI) {
           : (card.staleCount ?? 0) >= 3,
         running: card.is_running ?? false,
         blocked: card.is_blocked ?? false,
+        respawning: (card as any).respawning === true,
         relationship: sessionRelationship(sid),
         depth: visualDepth(sid),
       });
@@ -2224,6 +2885,7 @@ export default function (pi: ExtensionAPI) {
         stale: false,
         running: false,
         blocked: false,
+        respawning: false,
         relationship: sessionRelationship(entry.session_id),
         depth: visualDepth(entry.session_id),
       });
@@ -2231,128 +2893,6 @@ export default function (pi: ExtensionAPI) {
 
     rows.sort((a, b) => a.name.localeCompare(b.name));
     return rows;
-  }
-
-  function navigateToAgent(name: string): void {
-    if (!identity) return;
-    const target = resolveTarget(name);
-
-    const pane = target?.tmux_pane;
-
-    if (pane) {
-      // pane_id is globally unique — select-pane handles same-window,
-      // same-session-different-window, and (with switch-client) cross-session.
-      try {
-        // Cross-session: switch to the session containing the pane first.
-        const info = spawnSync(
-          "tmux",
-          [
-            "display-message",
-            "-p",
-            "-t",
-            pane,
-            "#{session_name}:#{window_index}",
-          ],
-          { encoding: "utf-8" },
-        );
-        if (info.status === 0 && info.stdout.trim()) {
-          spawnSync("tmux", ["switch-client", "-t", info.stdout.trim()], {
-            encoding: "utf-8",
-          });
-        }
-        // Select the specific pane (works for same-window and cross-window).
-        const r = spawnSync("tmux", ["select-pane", "-t", pane], {
-          encoding: "utf-8",
-        });
-        if (r.status !== 0) {
-          currentCtx?.ui?.notify?.(
-            `coms: can't select pane for ${name}`,
-            "error",
-          );
-        }
-      } catch {
-        currentCtx?.ui?.notify?.("coms: tmux not available", "error");
-      }
-      return;
-    }
-
-    // No pane ID — fall back to session:window or window-name scan.
-    let tmuxTarget: string | undefined;
-
-    if (target?.tmux_session) {
-      tmuxTarget = `${target.tmux_session}:${target.tmux_window ?? name}`;
-    } else {
-      try {
-        const list = spawnSync(
-          "tmux",
-          ["list-windows", "-a", "-F", "#{session_name}:#{window_name}"],
-          { encoding: "utf-8" },
-        );
-        if (list.status === 0) {
-          tmuxTarget = list.stdout
-            .trim()
-            .split("\n")
-            .find((l) => l.endsWith(`:${name}`));
-        }
-      } catch {
-        /* tmux not available */
-      }
-    }
-
-    if (!tmuxTarget) {
-      currentCtx?.ui?.notify?.(
-        `coms: no tmux location found for ${name}`,
-        "error",
-      );
-      return;
-    }
-
-    try {
-      const result = spawnSync("tmux", ["switch-client", "-t", tmuxTarget], {
-        encoding: "utf-8",
-      });
-      if (result.status !== 0) {
-        currentCtx?.ui?.notify?.(`coms: can't navigate to ${name}`, "error");
-      }
-    } catch {
-      currentCtx?.ui?.notify?.("coms: tmux not available", "error");
-    }
-  }
-
-  function closeAgent(name: string): void {
-    const target = resolveTarget(name);
-    const pane = target?.tmux_pane;
-    if (!pane) {
-      currentCtx?.ui?.notify?.(`coms: no tmux pane known for ${name}`, "error");
-      return;
-    }
-    try {
-      const r = spawnSync("tmux", ["kill-pane", "-t", pane], {
-        encoding: "utf-8",
-      });
-      if (r.status !== 0) {
-        currentCtx?.ui?.notify?.(`coms: couldn't close ${name}`, "error");
-        return;
-      }
-      // Cascade — kill the target's subs session so its subagents die too.
-      spawnSync("tmux", ["kill-session", "-t", `${name}-subs`]);
-      // Broadcast the goodbye on behalf of the dead peer — we're still alive
-      // so there's no shutdown timing issue. All peers drop the card immediately.
-      if (target?.session_id) {
-        void broadcastPeerClosed(target.session_id);
-      }
-      // Drop from our own pool immediately too.
-      const closedIsChild =
-        identity && target
-          ? agentRelationship(identity.name, target.name) === "child"
-          : false;
-      peerCards.delete(target?.session_id ?? "");
-      updateSpinnerTimer();
-      host.requestRender();
-      if (closedIsChild) void broadcastStatus(agentRunning);
-    } catch {
-      currentCtx?.ui?.notify?.("coms: tmux not available", "error");
-    }
   }
 
   // ━━ Pool widget rendering ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -2369,21 +2909,34 @@ export default function (pi: ExtensionAPI) {
       return [];
     }
 
-    const effectiveSel = selectedIndex < rows.length ? selectedIndex : -1;
-    const out: string[] = [];
+    const cells: string[] = [];
+
+    // Use └ icon + indent when this is a tree node below the top row:
+    //   depth > 1: any deeply nested agent (grandchild+ from root's view)
+    //   depth === 1 AND relationship !== "child": sibling's child visible from non-root
+    // Use relationship icon otherwise (depth 0, or depth 1 direct own child → ↓).
+    const usesRelIcon = (r: (typeof rows)[number]): boolean =>
+      r.depth === 0 || (r.depth === 1 && r.relationship === "child");
+    const indentOf = (r: (typeof rows)[number]): string =>
+      usesRelIcon(r) ? "" : "  ".repeat(Math.max(1, r.depth - 1));
+    // padEnd counts code units; pad by terminal width so wide glyphs align.
+    const padVisible = (s: string, w: number): string =>
+      s + " ".repeat(Math.max(0, w - visibleWidth(s)));
+
+    // Size the name/model columns to the widest entry so cells stay compact.
+    const nameW = Math.max(
+      ...rows.map((r) => visibleWidth(indentOf(r) + r.name)),
+    );
+    const modelW = Math.max(
+      ...rows.map((r) => visibleWidth(abbreviateModel(r.model))),
+    );
 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]!;
-      const isSelected = i === effectiveSel;
       const pctLabel = r.pct == null ? "--%" : `${r.pct}%`;
 
-      // Use └ icon + indent when this is a tree node below the top row:
-      //   depth > 1: any deeply nested agent (grandchild+ from root's view)
-      //   depth === 1 AND relationship !== "child": sibling's child visible from non-root
-      // Use relationship icon otherwise (depth 0, or depth 1 direct own child → ↓).
-      const useRelIcon =
-        r.depth === 0 || (r.depth === 1 && r.relationship === "child");
-      const indent = useRelIcon ? "" : "  ".repeat(Math.max(1, r.depth - 1));
+      const useRelIcon = usesRelIcon(r);
+      const indent = indentOf(r);
       const relIcon = useRelIcon
         ? theme.fg(
             "dim",
@@ -2394,50 +2947,72 @@ export default function (pi: ExtensionAPI) {
         : theme.fg("dim", "└");
 
       if (r.stale) {
-        const dimRow = `✗ ${indent}${r.name.padEnd(11)} ${abbreviateModel(r.model).padEnd(16)}  ${pctLabel.padStart(4)}  —  ${r.purpose || ""}`;
-        const truncated = truncateToWidth(
-          (isSelected ? "❯ " : "  ") + theme.fg("dim", dimRow),
-          width,
-        );
-        out.push(isSelected ? theme.bold(truncated) : truncated);
+        // Same lead as live rows (marker, space, icon) so columns line up.
+        const dimRow = `${padVisible(indent + r.name, nameW)}  ${padVisible(abbreviateModel(r.model), modelW)}  ${pctLabel.padStart(4)}`;
+        const cell =
+          "  " +
+          theme.fg("dim", "✗ ") +
+          relIcon +
+          theme.fg("dim", dimRow);
+        cells.push(cell);
         continue;
       }
 
       const swatch = r.blocked
         ? theme.fg("warning", "⊘")
-        : r.running
-          ? hexFg(
-              r.color,
+        : r.respawning
+          ? theme.fg(
+              "warning",
               SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length]!,
             )
-          : r.pending
-            ? theme.fg("dim", "●")
-            : hexFg(r.color, "●");
+          : r.running
+            ? hexFg(
+                r.color,
+                SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length]!,
+              )
+            : r.pending
+              ? theme.fg("dim", "●")
+              : hexFg(r.color, "●");
       const namePart = !useRelIcon
-        ? theme.fg("dim", (indent + r.name).padEnd(11 + indent.length))
-        : theme.fg("accent", r.name.padEnd(11));
-      const modelPart = theme.fg("dim", abbreviateModel(r.model).padEnd(16));
+        ? theme.fg("dim", padVisible(indent + r.name, nameW))
+        : theme.fg("accent", padVisible(r.name, nameW));
+      const modelPart = theme.fg(
+        "dim",
+        padVisible(abbreviateModel(r.model), modelW),
+      );
       const pctPart = theme.fg(
         r.pending ? "dim" : "accent",
         pctLabel.padStart(4),
       );
-      const sep = theme.fg("dim", "  —  ");
-      const purposePart = theme.fg("muted", r.purpose || "");
 
-      const rawLine =
-        (isSelected ? "❯ " : "  ") +
+      const cell =
+        "  " +
         swatch +
         " " +
         relIcon +
         namePart +
-        " " +
+        "  " +
         modelPart +
-        " " +
-        pctPart +
-        sep +
-        purposePart;
-      const truncated = truncateToWidth(rawLine, width);
-      out.push(isSelected ? theme.bold(truncated) : truncated);
+        "  " +
+        pctPart;
+      cells.push(cell);
+    }
+
+    // Flow the cells left to right and wrap when the line is full. All cells
+    // share one width so the wrapped lines stay aligned. Few agents fit on
+    // one line; a narrow terminal falls back to one cell per line.
+    const cellW = Math.max(...cells.map((c) => visibleWidth(c)));
+    const gap = 4;
+    const perLine = Math.max(1, Math.floor((width + gap) / (cellW + gap)));
+    const out: string[] = [];
+    for (let i = 0; i < cells.length; i += perLine) {
+      const line = cells
+        .slice(i, i + perLine)
+        .map((c, j, arr) =>
+          j < arr.length - 1 ? padVisible(c, cellW + gap) : c,
+        )
+        .join("");
+      out.push(truncateToWidth(line, width));
     }
 
     return out;
@@ -2480,9 +3055,10 @@ export default function (pi: ExtensionAPI) {
   }
 
   function resolveTarget(target: string): RegistryEntry | null {
-    // Tolerate a leading @ — the mention UI and coms_list surface names as
-    // "@name", and models tend to pass that form straight into target.
-    target = target.replace(/^@/, "");
+    // Tolerate a leading sigil — the mention UI and coms_list surface names as
+    // "%name", and models tend to pass that form straight into target. "@name"
+    // stays accepted for back-compat.
+    target = target.replace(PEER_SIGIL_PREFIX, "");
     // Search display pools first (own-name + extra).
     const displayEntries = readAllDisplayEntries();
     const byName = displayEntries.find((e) => e.name === target);
@@ -2552,6 +3128,13 @@ export default function (pi: ExtensionAPI) {
       const agents = collected.map((c, i) => {
         const r = pongs[i];
         const pong = r.status === "fulfilled" ? r.value : null;
+        // Prefer the live pong (current) over the registry snapshot (only as
+        // fresh as the last keepalive tick). Both may be absent on an older
+        // peer, in which case idle is simply unknown and reported as such.
+        const lastEnd =
+          pong?.last_turn_end_at ?? c.entry.last_turn_end_at ?? null;
+        const running = pong?.is_running ?? c.entry.is_running ?? false;
+        const idleMs = idleMsSince(lastEnd, running);
         return {
           name: c.entry.name,
           session_id: c.entry.session_id,
@@ -2562,6 +3145,12 @@ export default function (pi: ExtensionAPI) {
           alive: pong != null,
           context_used_pct: pong ? pong.context_used_pct : null,
           color: c.entry.color,
+          running,
+          blocked: pong?.is_blocked ?? false,
+          idle_ms: idleMs,
+          // Precomputed so the reader does not have to know the TTL: past this
+          // point the prompt cache is cold anyway and a cold respawn is free.
+          cache_cold: idleMs != null ? idleMs >= CACHE_TTL_MS : false,
         };
       });
 
@@ -2575,7 +3164,12 @@ export default function (pi: ExtensionAPI) {
                     ? ` ${a.context_used_pct}%`
                     : " ?%";
                 const live = a.alive ? "●" : "✗";
-                return `${live} @${a.name} (${a.model})${ctxStr}${a.purpose ? ` — ${a.purpose}` : ""}`;
+                const state = a.running
+                  ? " running"
+                  : a.blocked
+                    ? " blocked"
+                    : ` idle ${formatIdle(a.idle_ms)}${a.cache_cold ? " (cache cold)" : ""}`;
+                return `${live} ${PEER_SIGIL}${a.name} (${a.model})${ctxStr}${state}${a.purpose ? ` — ${a.purpose}` : ""}`;
               })
               .join("\n");
 
@@ -2613,7 +3207,15 @@ export default function (pi: ExtensionAPI) {
             : theme.fg("error", "✗");
           const pct =
             a.context_used_pct != null ? `${a.context_used_pct}%` : "?%";
-          return `${dot} ${theme.fg("accent", `@${a.name}`)} ${theme.fg("dim", a.model)} ${theme.fg("warning", pct)}`;
+          const state = a.running
+            ? theme.fg("success", "running")
+            : a.blocked
+              ? theme.fg("warning", "blocked")
+              : theme.fg(
+                  a.cache_cold ? "warning" : "dim",
+                  `idle ${formatIdle(a.idle_ms ?? null)}`,
+                );
+          return `${dot} ${theme.fg("accent", `${PEER_SIGIL}${a.name}`)} ${theme.fg("dim", a.model)} ${theme.fg("warning", pct)} ${state}`;
         })
         .join("\n");
       return new Text(header + "\n" + rows, 0, 0);
@@ -2625,7 +3227,9 @@ export default function (pi: ExtensionAPI) {
     label: "Coms Send",
     description:
       "Send a message to a peer agent. Fire-and-forget: returns once the receiver acks delivery. " +
-      "The receiver is steered immediately and decides whether to reply via their own coms_send. " +
+      "An idle receiver starts a turn at once; a busy one gets it in its inbox, run when it is idle. " +
+      "The receiver decides whether to reply via their own coms_send. " +
+      "To replace stale orders, use coms_interrupt instead. " +
       "Throws if the receiver is unreachable.",
     parameters: Type.Object({
       target: Type.String({
@@ -2720,6 +3324,468 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // ━━ coms_respawn / coms_request_respawn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // Tools can't drive session replacement directly (tools get ExtensionContext,
+  // not ExtensionCommandContext). coms_respawn queues the /coms-respawn command
+  // as a follow-up user message; the command handler does the real work.
+
+  pi.registerTool({
+    name: "coms_respawn",
+    label: "Coms Respawn",
+    description:
+      "Respawn your own agent session: shed stale context by starting a fresh session in-process. " +
+      "Your identity (role file) carries over via pi's system-prompt regeneration. " +
+      "Queues the /coms-respawn command as a follow-up; takes effect once the current turn settles. " +
+      "Warm by default: the fresh session acts on your note immediately, which is what you " +
+      "want when handing work back to the human or continuing a task. Set cold:true only to " +
+      "park silently until another agent wakes you: the note is seeded as context (rendered " +
+      "as a note, not a prompt) and fires NO turn.",
+    parameters: Type.Object({
+      note: Type.Optional(
+        Type.String({
+          description:
+            "Kickoff note for your fresh session (what you're continuing). Defaults to a generic continue-work note.",
+        }),
+      ),
+      cold: Type.Optional(
+        Type.Boolean({
+          description:
+            "Respawn without firing a turn: seed the note as context and idle. Use only to park until another agent wakes you, not when work should continue.",
+        }),
+      ),
+    }),
+    async execute(_callId, params) {
+      if (!identity) {
+        throw new Error("coms not initialised");
+      }
+      pendingRespawn = {
+        note: params.note || undefined,
+        conversation_id: lastRespawnRequestConversationId ?? undefined,
+        cold: params.cold === true,
+      };
+      lastRespawnRequestConversationId = null;
+      // One respawn per session: a second call updates the pending note
+      // instead of stacking a duplicate follow-up (which would respawn twice).
+      const queuedNow = !respawnFollowUpQueued;
+      if (queuedNow) {
+        pi.sendUserMessage("/coms-respawn", {
+          deliverAs: "followUp",
+          expandPromptTemplates: true,
+        });
+        respawnFollowUpQueued = true;
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: queuedNow
+              ? "Queued /coms-respawn as a follow-up. Your session will be replaced with a fresh one once the current turn settles."
+              : "coms_respawn already queued — note updated. It takes effect once the current turn settles.",
+          },
+        ],
+        details: {
+          note: params.note ?? null,
+          cold: params.cold === true,
+          conversation_id: pendingRespawn.conversation_id ?? null,
+        },
+      };
+    },
+    renderCall(args, theme) {
+      const note = (args as any).note ?? "";
+      const preview = note.length > 60 ? note.slice(0, 57) + "..." : note;
+      return new Text(
+        theme.fg("toolTitle", theme.bold("coms_respawn")) +
+          (preview
+            ? theme.fg("dim", " — ") + theme.fg("muted", preview)
+            : ""),
+        0,
+        0,
+      );
+    },
+    renderResult(result, _options, theme) {
+      const t = result.content[0];
+      return new Text(
+        theme.fg("success", "↻ ") + (t?.type === "text" ? t.text : ""),
+        0,
+        0,
+      );
+    },
+  });
+
+  pi.registerTool({
+    name: "coms_request_respawn",
+    label: "Coms Request Respawn",
+    description:
+      "Ask a peer agent to respawn its session (shed stale context). The peer sees the request " +
+      "as a message and decides for itself; nothing is forced. Ack-on-delivery like coms_send. " +
+      "conversation_id is auto-filled with your session id so the peer's fresh session can " +
+      "correlate the exchange. Throws if the peer is unreachable.",
+    parameters: Type.Object({
+      to: Type.String({
+        description:
+          "Peer name (preferred, scoped to your project) or session_id (global).",
+      }),
+      reason: Type.Optional(
+        Type.String({
+          description: "Why the peer should respawn (shown to the peer).",
+        }),
+      ),
+    }),
+    async execute(_callId, params) {
+      if (!identity) {
+        throw new Error("coms not initialised");
+      }
+      const target = resolveTarget(params.to);
+      if (!target) {
+        throw new Error(`coms: no live agent matching "${params.to}"`);
+      }
+      const hops = currentInbound ? currentInbound.hops + 1 : 0;
+      if (hops >= MAX_HOPS) {
+        throw new Error(`coms: hop limit reached (${hops} >= ${MAX_HOPS})`);
+      }
+      const msg_id = ulid();
+      const env: RespawnRequestEnvelope = {
+        type: "respawn_request",
+        msg_id,
+        sender_session: identity.session_id,
+        sender_endpoint: identity.endpoint,
+        sender_name: identity.name,
+        sender_cwd: identity.cwd,
+        hops,
+        timestamp: nowIso(),
+        reason: params.reason ?? null,
+        // Auto-filled: the sender's session id is the stable end of the
+        // exchange (the receiver's session is about to be replaced), so it
+        // threads the conversation across the receiver's respawn.
+        conversation_id: identity.session_id,
+      };
+
+      await sendEnvelope(target.endpoint, env);
+      try {
+        pi.appendEntry("coms-log", {
+          event: "outbound_respawn_request",
+          msg_id,
+          target: target.name,
+          hops,
+        });
+      } catch {
+        /* best-effort */
+      }
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `coms_request_respawn → ${target.name}`,
+          },
+        ],
+        details: {
+          msg_id,
+          target: target.name,
+          target_session: target.session_id,
+          hops,
+        },
+      };
+    },
+    renderCall(args, theme) {
+      const tgt = (args as any).to ?? "?";
+      const reason = (args as any).reason ?? "";
+      const preview = reason.length > 60 ? reason.slice(0, 57) + "..." : reason;
+      return new Text(
+        theme.fg("toolTitle", theme.bold("coms_request_respawn ")) +
+          theme.fg("accent", tgt) +
+          (preview
+            ? theme.fg("dim", " — ") + theme.fg("muted", preview)
+            : ""),
+        0,
+        0,
+      );
+    },
+    renderResult(result, _options, theme) {
+      const d = result.details as any;
+      if (!d) {
+        const t = result.content[0];
+        return new Text(t?.type === "text" ? t.text : "", 0, 0);
+      }
+      return new Text(
+        theme.fg("success", "↻ ") +
+          theme.fg("accent", d.target) +
+          theme.fg("dim", `  msg_id `) +
+          theme.fg("warning", d.msg_id),
+        0,
+        0,
+      );
+    },
+  });
+
+  // ━━ coms_cold_respawn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // Sibling of coms_request_respawn with deliberately different semantics: this
+  // one DECIDES rather than asks. The peer retains no veto because a veto needs
+  // a turn to exercise, and that turn would re-send the whole stale context at
+  // uncached price - the exact cost this tool exists to avoid. The peer's
+  // interests are protected structurally instead: it is skipped whenever work is
+  // in flight (running, blocked, or already respawning).
+
+  pi.registerTool({
+    name: "coms_cold_respawn",
+    label: "Coms Cold Respawn",
+    description:
+      "Replace an IDLE peer's session with a fresh one without costing it a turn. Unlike " +
+      "coms_request_respawn, the peer is not asked and never wakes: no message is delivered, no LLM " +
+      "call is made, and it does not reheat the context it is about to discard. Your note is seeded " +
+      "as stored context for whenever it is next prompted. A peer that is running, blocked, or " +
+      "already respawning is SKIPPED, not errored - check the result. Use this to recycle stale " +
+      "peers between tasks (see idle time in coms_list).",
+    parameters: Type.Object({
+      to: Type.String({
+        description:
+          "Peer name (preferred, scoped to your project) or session_id (global).",
+      }),
+      note: Type.Optional(
+        Type.String({
+          description:
+            "Note seeded into the peer's fresh session as stored context (what it should know / pick up next).",
+        }),
+      ),
+      reason: Type.Optional(
+        Type.String({
+          description: "Why it is being recycled (for the audit log).",
+        }),
+      ),
+    }),
+    async execute(_callId, params) {
+      if (!identity) {
+        throw new Error("coms not initialised");
+      }
+      const target = resolveTarget(params.to);
+      if (!target) {
+        throw new Error(`coms: no live agent matching "${params.to}"`);
+      }
+      if (target.session_id === identity.session_id) {
+        throw new Error(
+          "coms: use coms_respawn with cold:true to respawn your own session",
+        );
+      }
+      const hops = currentInbound ? currentInbound.hops + 1 : 0;
+      if (hops >= MAX_HOPS) {
+        throw new Error(`coms: hop limit reached (${hops} >= ${MAX_HOPS})`);
+      }
+      const msg_id = ulid();
+      const env: RespawnColdEnvelope = {
+        type: "respawn_cold",
+        msg_id,
+        sender_session: identity.session_id,
+        sender_endpoint: identity.endpoint,
+        sender_name: identity.name,
+        sender_cwd: identity.cwd,
+        hops,
+        timestamp: nowIso(),
+        note: params.note ?? null,
+        reason: params.reason ?? null,
+        conversation_id: identity.session_id,
+      };
+
+      const resp = await sendEnvelope(target.endpoint, env);
+      // The ack carries the outcome: the receiver's guardrails run before it
+      // replies, so a skip is known here without polling.
+      const skipped =
+        resp && typeof (resp as any).skipped === "string"
+          ? ((resp as any).skipped as string)
+          : null;
+      try {
+        pi.appendEntry("coms-log", {
+          event: "outbound_respawn_cold",
+          msg_id,
+          target: target.name,
+          skipped,
+          hops,
+        });
+      } catch {
+        /* best-effort */
+      }
+
+      const text = skipped
+        ? `coms_cold_respawn → ${target.name}: skipped (${skipped}), session left intact`
+        : `coms_cold_respawn → ${target.name}: queued, no turn fired`;
+      return {
+        content: [{ type: "text" as const, text }],
+        details: {
+          msg_id,
+          target: target.name,
+          target_session: target.session_id,
+          skipped,
+          hops,
+        },
+      };
+    },
+    renderCall(args, theme) {
+      const tgt = (args as any).to ?? "?";
+      const reason = (args as any).reason ?? "";
+      const preview = reason.length > 60 ? reason.slice(0, 57) + "..." : reason;
+      return new Text(
+        theme.fg("toolTitle", theme.bold("coms_cold_respawn ")) +
+          theme.fg("accent", tgt) +
+          (preview
+            ? theme.fg("dim", " — ") + theme.fg("muted", preview)
+            : ""),
+        0,
+        0,
+      );
+    },
+    renderResult(result, _options, theme) {
+      const d = result.details as any;
+      if (!d) {
+        const t = result.content[0];
+        return new Text(t?.type === "text" ? t.text : "", 0, 0);
+      }
+      if (d.skipped) {
+        return new Text(
+          theme.fg("warning", "⊘ ") +
+            theme.fg("accent", d.target) +
+            theme.fg("dim", `  skipped: ${d.skipped}`),
+          0,
+          0,
+        );
+      }
+      return new Text(
+        theme.fg("success", "❄ ") +
+          theme.fg("accent", d.target) +
+          theme.fg("dim", "  cold, no turn"),
+        0,
+        0,
+      );
+    },
+  });
+
+  // ━━ coms_interrupt ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // Stop a peer and clear its backlog. The receiver does the work in
+  // handleInterrupt; the ack says what happened.
+
+  pi.registerTool({
+    name: "coms_interrupt",
+    label: "Coms Interrupt",
+    description:
+      "Stop a peer's current turn and drop every coms message still queued for it, then optionally " +
+      "give it one new prompt. Use when your earlier messages to the peer are stale, so it does not " +
+      "work through old orders. The peer is told who interrupted it and which queued messages were " +
+      "dropped. A peer blocked on a human dialog is not stopped; its queue is still dropped and the " +
+      "new prompt runs when the dialog ends. Without a prompt the peer stops and waits.",
+    parameters: Type.Object({
+      to: Type.String({
+        description:
+          "Peer name (preferred, scoped to your project) or session_id (global).",
+      }),
+      prompt: Type.Optional(
+        Type.String({
+          description:
+            "New instructions that replace whatever the peer was doing. Omit to just stop it.",
+        }),
+      ),
+    }),
+    async execute(_callId, params) {
+      if (!identity) {
+        throw new Error("coms not initialised");
+      }
+      const target = resolveTarget(params.to);
+      if (!target) {
+        throw new Error(`coms: no live agent matching "${params.to}"`);
+      }
+      if (target.session_id === identity.session_id) {
+        throw new Error("coms: cannot interrupt your own session");
+      }
+      const hops = currentInbound ? currentInbound.hops + 1 : 0;
+      if (hops >= MAX_HOPS) {
+        throw new Error(`coms: hop limit reached (${hops} >= ${MAX_HOPS})`);
+      }
+      const msg_id = ulid();
+      const env: InterruptEnvelope = {
+        type: "interrupt",
+        msg_id,
+        sender_session: identity.session_id,
+        sender_endpoint: identity.endpoint,
+        sender_name: identity.name,
+        sender_cwd: identity.cwd,
+        hops,
+        timestamp: nowIso(),
+        prompt: params.prompt ?? null,
+      };
+
+      const resp = (await sendEnvelope(target.endpoint, env)) as any;
+      const aborted = resp?.aborted === true;
+      const dropped = typeof resp?.dropped === "number" ? resp.dropped : 0;
+      const blocked = resp?.blocked === true;
+      try {
+        pi.appendEntry("coms-log", {
+          event: "outbound_interrupt",
+          msg_id,
+          target: target.name,
+          aborted,
+          dropped,
+          hops,
+        });
+      } catch {
+        /* best-effort */
+      }
+
+      const state = aborted
+        ? "turn stopped"
+        : blocked
+          ? "blocked on a dialog, not stopped"
+          : "was idle";
+      const text = `coms_interrupt → ${target.name}: ${state}, dropped ${dropped} queued`;
+      return {
+        content: [{ type: "text" as const, text }],
+        details: {
+          msg_id,
+          target: target.name,
+          target_session: target.session_id,
+          aborted,
+          dropped,
+          blocked,
+          hops,
+        },
+      };
+    },
+    renderCall(args, theme) {
+      const tgt = (args as any).to ?? "?";
+      const prompt = (args as any).prompt ?? "";
+      const preview = prompt.length > 60 ? prompt.slice(0, 57) + "..." : prompt;
+      return new Text(
+        theme.fg("toolTitle", theme.bold("coms_interrupt ")) +
+          theme.fg("accent", tgt) +
+          (preview
+            ? theme.fg("dim", " — ") + theme.fg("muted", preview)
+            : ""),
+        0,
+        0,
+      );
+    },
+    renderResult(result, _options, theme) {
+      const d = result.details as any;
+      if (!d) {
+        const t = result.content[0];
+        return new Text(t?.type === "text" ? t.text : "", 0, 0);
+      }
+      const state = d.aborted ? "stopped" : d.blocked ? "blocked" : "idle";
+      return new Text(
+        theme.fg("warning", "■ ") +
+          theme.fg("accent", d.target) +
+          theme.fg("dim", `  ${state}, dropped ${d.dropped}`),
+        0,
+        0,
+      );
+    },
+  });
+
+  // ━━ agent_settled: deliver the next inbox item ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // agent_settled is pi's final-idle signal (agent_end is not: retries and
+  // queued work can follow it). A run started from here is deferred by pi until
+  // every settled handler is done, so this cannot race other handlers.
+  pi.on("agent_settled", async () => {
+    if (!identity) return;
+    pumpInbox();
+  });
+
   // ━━ agent_start: arm currentInbound for hop-count inheritance ━━━━━━━━━━━━━━
   // Reads hops directly from the coms-inbound message details.
   // Proactive (non-coms) turns set currentInbound = null so outbound
@@ -2730,7 +3796,6 @@ export default function (pi: ExtensionAPI) {
     agentRunning = true;
     broadcastStatus(true);
     updateSpinnerTimer();
-    selectedIndex = -1;
     const initiator = findTurnInitiator(ctx.sessionManager.getBranch());
     if (
       initiator?.type === "custom_message" &&
@@ -2747,18 +3812,92 @@ export default function (pi: ExtensionAPI) {
 
   // (agent_end auto-reply removed — agents decide whether to reply via coms_send)
 
-  pi.on("before_agent_start", async (_event, ctx) => {
-    if (!identity || !ctx.hasUI) return;
-    try {
-      ctx.ui.setWorkingVisible(false);
-    } catch {
-      /* ignore */
+  // ━━ The coms prompt (single tail block) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // ONE block, appended LAST, holding everything that defines this agent: who
+  // it is, how it writes, who its teammates are, and how it manages its own
+  // session.
+  //
+  // Why a single tail block and not --append-system-prompt files:
+  //   pi assembles the prompt as base + tool guidelines + appendSystemPrompt +
+  //   AGENTS.md context files + skills + cwd. Anything passed with
+  //   --append-system-prompt therefore sits in the MIDDLE, outranked by recency
+  //   by ~5k chars of AGENTS.md and skill listings that follow it, and dwarfed
+  //   by ~13k chars of dense tool guidelines ahead of it. Splitting identity
+  //   and shared rules across two appends made it two soft hints instead of one
+  //   rule. Custom sections render after cwd, so the block is genuinely last.
+  //
+  // Why a section and not `return { systemPrompt }`:
+  //   A returned systemPrompt is a per-run force. pi drops it when the run
+  //   ends, and a run started by pi.sendMessage(..., { triggerTurn: true })
+  //   (every coms-inbound on an idle agent) skips before_agent_start, so that
+  //   run went out WITHOUT this block. The system prompt flipped between runs
+  //   and every flip cost a prompt-cache miss after the tool list. A section
+  //   is recorded in the transcript's system message (pi appends a delta only
+  //   when the text changes), so every run replays the same bytes, however it
+  //   was started. Constant text -> no delta after the first turn.
+  const CACHE_TTL_MIN = Math.round(CACHE_TTL_MS / 60_000);
+  // Tag name of the coms block in the system prompt: renders as <coms>...</coms>.
+  const COMS_PROMPT_SECTION = "coms";
+  // Read once per session, not once per turn: the role file does not change
+  // under a live agent, and a per-turn read would be disk I/O on the hot path.
+  // A session with no role file still gets the shared rules, read from the same
+  // folders the role lookup would have used.
+  const roleParts = readRoleParts(process.argv);
+  // The Team section and the secrets rules depend on the roster, so they are
+  // filled in here ({{team}}, {{secrets}} in _common.md). Read once: the prompt
+  // must stay byte-stable for the prompt cache.
+  let sharedCommon = roleParts.common || readSharedCommon();
+  try {
+    const { roster, summaries } = rosterForPrompt(process.cwd());
+    sharedCommon = expandCommon(sharedCommon, roster, summaries);
+  } catch {
+    /* settings unreadable: keep the placeholders out of sight at least */
+    sharedCommon = sharedCommon.replace(/^\s*\{\{(team|secrets)\}\}\s*$/gm, "");
+  }
+
+  function buildComsPrompt(): string {
+    return assembleComsPrompt({
+      name: identity?.name ?? "this agent",
+      role: roleParts.body,
+      common: sharedCommon,
+      hygiene: assembleSessionHygiene({
+        cacheTtlMin: CACHE_TTL_MIN,
+        isOrchestrator: /orchestrator/i.test(identity?.name ?? ""),
+      }),
+    });
+  }
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!identity) return;
+    if (ctx.hasUI) {
+      try {
+        ctx.ui.setWorkingVisible(false);
+      } catch {
+        /* ignore */
+      }
     }
+    // Mutate the shared options in place: later handlers see it, and pi
+    // records it in the transcript. Do not return systemPrompt (see above).
+    // `sections` is missing from the pinned dev types (0.84.3) and from old pi
+    // builds; there, fall back to the per-run force so the block still lands.
+    const sections = (
+      event.systemPromptOptions as { sections?: Record<string, string> }
+    ).sections;
+    if (sections) {
+      sections[COMS_PROMPT_SECTION] = buildComsPrompt();
+      return;
+    }
+    return {
+      systemPrompt: `${event.systemPrompt}\n\n${buildComsPrompt()}`,
+    };
   });
 
   pi.on("agent_end", async () => {
     if (!identity) return;
     agentRunning = false;
+    // Recorded here rather than on a timer: agent_end is the moment the context
+    // stops changing, which is exactly when the prompt cache starts going cold.
+    lastTurnEndAt = nowIso();
     broadcastStatus(false);
     updateSpinnerTimer();
     if (!firstTurnDone) {
@@ -2779,7 +3918,8 @@ export default function (pi: ExtensionAPI) {
       if (entry.type !== "message" || !entry.message?.role) continue;
       const role: string = entry.message.role;
       if (role !== "user" && role !== "assistant") continue;
-      const content = entry.message.content;
+      const content =
+        "content" in entry.message ? entry.message.content : undefined;
       const text =
         typeof content === "string"
           ? content
@@ -2849,14 +3989,13 @@ export default function (pi: ExtensionAPI) {
           pid: process.pid,
           endpoint: identity.endpoint,
           cwd: identity.cwd,
-          started_at: nowIso(),
+          started_at: identity.started_at,
           explicit: identity.explicit,
           version: 1,
           context_used_pct: Math.round(ctx?.getContextUsage()?.percent ?? 0),
           heartbeat_at: nowIso(),
-          tmux_session: identity.tmux_session,
-          tmux_window: identity.tmux_window,
-          tmux_pane: identity.tmux_pane,
+          is_running: agentRunning,
+          last_turn_end_at: lastTurnEndAt ?? undefined,
         };
         for (const p of allProjects()) {
           try { writeRegistryAtomic(live, p); } catch { /* best-effort */ }
@@ -2909,7 +4048,7 @@ export default function (pi: ExtensionAPI) {
               pid: process.pid,
               endpoint: identity.endpoint,
               cwd: identity.cwd,
-              started_at: nowIso(),
+              started_at: identity.started_at,
               explicit: identity.explicit,
               version: 1,
             };
@@ -2923,7 +4062,10 @@ export default function (pi: ExtensionAPI) {
         try {
           const extra = extraProjects.filter((p) => p !== identity?.project);
           const suffix = extra.length > 0 ? ` [${extra.join(", ")}]` : "";
-          ctx.ui.setStatus("coms", `@${identity?.name ?? ""}${suffix}`);
+          ctx.ui.setStatus(
+            "coms",
+            `${PEER_SIGIL}${identity?.name ?? ""}${suffix}`,
+          );
           ctx.ui.notify(
             `coms: joined project ${p} · pools: ${allProjects().join(", ")}`,
             "info",
@@ -2936,21 +4078,166 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // ━━ /coms-respawn command ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // Queued by the coms_respawn tool. Only the command context (not the tool
+  // context) can drive session replacement, so the real work lives here.
+  pi.registerCommand("coms-respawn", {
+    description:
+      "Respawn this agent's session in-process: fresh context, same identity (role file)",
+    handler: async (_args, ctx) => {
+      if (!identity) return;
+      // This command was queued by coms_respawn; clear the queue marker so a
+      // later coms_respawn call in this session queues a fresh follow-up.
+      respawnFollowUpQueued = false;
+      const pending = pendingRespawn;
+      try {
+        await ctx.waitForIdle();
+      } catch {
+        // Agent never settled — re-queue the follow-up so the respawn retries
+        // once this turn settles; respawning now would race the active turn.
+        pendingRespawn = pending;
+        try {
+          pi.sendUserMessage("/coms-respawn", {
+            deliverAs: "followUp",
+            expandPromptTemplates: true,
+          });
+          respawnFollowUpQueued = true;
+        } catch {
+          /* ignore */
+        }
+        try {
+          ctx.ui.notify("coms: couldn't reach idle, respawn re-queued", "warning");
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      pendingRespawn = null;
+
+      // Cold vs warm is the whole point of this path. Warm fires a kickoff turn
+      // so the peer continues immediately. Cold fires NOTHING: the note is
+      // seeded via setup() as a stored user message, and with no withSession
+      // callback there is no sendUserMessage and therefore no LLM request. The
+      // fresh session sits idle at zero API cost, and the note is already in
+      // context whenever someone next prompts it.
+      const cold = pending?.cold === true;
+      let kickoff: string;
+      const conversationId = pending?.conversation_id;
+      const continuation = conversationId
+        ? `\n\nContinuing conversation ${conversationId}.`
+        : "";
+      if (pending?.note && pending.note.trim()) {
+        kickoff = pending.note.trim() + continuation;
+      } else if (cold) {
+        kickoff =
+          "Your session was replaced to shed stale context while you were idle. " +
+          "No work is in flight. Await instructions." + continuation;
+      } else {
+        kickoff =
+          "You respawned to shed stale context. Continue your current work." +
+          continuation;
+      }
+
+      // Flag before newSession: cleanShutdown (session_shutdown) reads it to
+      // broadcast a respawning status and keep the registry entry alive.
+      respawning = true;
+      const parentSession = ctx.sessionManager.getSessionFile();
+
+      let cancelled = true;
+      try {
+        // Only plain data (strings) crosses into these callbacks: captured
+        // pi/ctx/sessionManager objects are stale after replacement and throw.
+        const result = await ctx.newSession({
+          parentSession,
+          setup: async (sm) => {
+            // Stored, not sent: appendMessage writes the note into the fresh
+            // session's history without dispatching a request. Used for cold
+            // only; the warm path delivers the same text as a real prompt.
+            if (cold) {
+              // Displayed custom message, not role:"user": the note must be in
+              // LLM context, but a user message renders as a sent prompt that
+              // never gets an answer, which made parking look like a stall.
+              sm.appendCustomMessageEntry("coms-respawn-note", kickoff, true);
+            }
+          },
+          // Omitted entirely when cold: any withSession callback that sends a
+          // message would trigger the turn this path exists to avoid.
+          ...(cold
+            ? {}
+            : {
+                withSession: async (freshCtx) => {
+                  await freshCtx.sendUserMessage(kickoff);
+                },
+              }),
+        });
+        cancelled = result.cancelled === true;
+      } catch {
+        cancelled = true;
+      }
+
+      if (cancelled) {
+        respawning = false;
+        try {
+          await broadcastStatus(agentRunning);
+        } catch {
+          /* ignore */
+        }
+        try {
+          ctx.ui.notify("coms: respawn cancelled", "warning");
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+  });
+
+  // ━━ /coms-setup slash command ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // Wires the global justfile shim (see extensions/coms-setup.ts). Pass this
+  // file's own URL: provenance matches the command entry that loaded it.
+  registerComsSetup(pi, import.meta.url, async (ctx) => {
+    const cwd = ctx.cwd ?? process.cwd();
+    const findings = migrationFindings(cwd);
+    const lines = findings.map((f) => `roles: ${f.text}`);
+    if (!needsMigration() && findings.length === 0) return ["roles: coms-roles.env is current"];
+    let run = false;
+    if (ctx.hasUI) {
+      try {
+        run = await ctx.ui.confirm(
+          "Set up roles, tools and MCP for this machine?",
+          "Opens /coms-roles: pick the roster, the tools per role and which role gets which MCP server.",
+        );
+      } catch {
+        run = false;
+      }
+    }
+    if (run) {
+      let all: string[] | null = null;
+      try {
+        all = pi.getAllTools().map((t) => t.name);
+      } catch {
+        /* unknown */
+      }
+      await runComsRoles(ctx, all);
+    } else {
+      lines.push("roles: run /coms-roles to set the roster, tools and MCP for this machine");
+    }
+    return lines;
+  });
+  registerComsRoles(pi);
+
+  // ━━ /coms-models slash command ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // Per-machine model overrides in coms.env (see extensions/coms-models.ts).
+  registerComsModels(pi);
+
   // ━━ Clean shutdown ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   let shuttingDown = false;
   async function cleanShutdown(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
-    // Cascade shutdown to subagents — kill the subs tmux session before any
-    // await so this runs synchronously even under abrupt kill (SIGHUP/SIGTERM).
-    if (identity) {
-      try {
-        spawnSync("tmux", ["kill-session", "-t", `${identity.name}-subs`]);
-      } catch {
-        /* no subs session — ignore */
-      }
-    }
-    await broadcastStatus(false, true);
+    // Respawn keeps the registry entry alive across the shutdown/start gap;
+    // peers are told the transition is intentional (respawning), not a close.
+    const isRespawn = respawning;
+    await broadcastStatus(false, !isRespawn, isRespawn);
     if (pingTimer) {
       try {
         clearInterval(pingTimer);
@@ -2991,20 +4278,22 @@ export default function (pi: ExtensionAPI) {
           /* ignore */
         }
       }
-      try {
-        for (const p of allProjects()) {
-          try {
-            removeRegistryEntry(p, identity.name);
-          } catch {
-            /* ignore */
+      if (!isRespawn) {
+        try {
+          for (const p of allProjects()) {
+            try {
+              removeRegistryEntry(p, identity.name);
+            } catch {
+              /* ignore */
+            }
           }
+        } catch {
+          /* ignore */
         }
-      } catch {
-        /* ignore */
       }
       try {
         pi.appendEntry("coms-log", {
-          event: "shutdown",
+          event: isRespawn ? "respawn" : "shutdown",
           session_id: identity.session_id,
         });
       } catch {
@@ -3029,7 +4318,6 @@ export default function (pi: ExtensionAPI) {
         /* ignore */
       }
     }
-    selectedIndex = -1;
   }
 
   pi.on("session_shutdown", async () => {

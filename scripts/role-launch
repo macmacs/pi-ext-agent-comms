@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Launch one role peer. The single implementation behind `just role` and
+# `just backoffice`.
+#
+#   scripts/role-launch <role> <launch-dir> [--team <pool>] [pi args...]
+#
+# Steps:
+#   1. Find the role file (scripts/role-resolve: project, user, shipped).
+#   2. Refuse a role that is not on the roster (PI_COMS_ROLES).
+#   3. Pick the pool, the model and the tools.
+#   4. exec pi in <launch-dir>.
+#
+# Settings go through scripts/coms-setting: environment > coms.env >
+# coms-roles.env > fallback. <ROLE> below is the role name in upper case with
+# `-` as `_`.
+#
+# Roster: PI_COMS_ROLES, a comma list. Default: the core four.
+#
+# Tools, highest first:
+#   your own -t / --tools / -xt / --exclude-tools  -> used as is, nothing added
+#   PI_COMS_TOOLS_<ROLE> (machine settings)        -> replaces `tools:` below
+#   `exclude_tools: a,b` in the role file          -> --exclude-tools a,b
+#   `tools: a,b` / `tools: none` in the role file  -> --tools <core>,a,b
+#   no key                                         -> no tool flags
+# `none` means "no role tools", only the core set.
+#
+# MCP grant: PI_COMS_MCP_<ROLE>, else `mcp: srv1,srv2` in the role file.
+#   no grant  -> --no-mcp, so no MCP server connects and pi has nothing to warn
+#                about (the codemode warning on machines with a global mcp.json)
+#   a grant   -> each server adds mcp__<server>__* to --tools. pi drops every
+#                MCP tool not named in --tools, so other servers stay out.
+#
+# The requested role tools go to the peer in PI_COMS_REQUESTED_TOOLS, so the
+# coms extension can warn about names that are not installed on this machine.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Tools every role gets, no matter what. Why an allowlist at all: tool schemas
+# are most of what ships to the model on every turn; see docs/team.md.
+# codemode is core: every peer can batch tool calls in a script.
+TOOLS_CORE="read,bash,edit,write,todo,ask_user_question,codemode,coms_send,coms_list,coms_respawn,coms_cold_respawn,coms_request_respawn,coms_interrupt,ctx_search,process"
+ROSTER_DEFAULT="orchestrator,builder,researcher,scribe"
+
+die() { echo "$*" >&2; exit 1; }
+
+name="${1:?usage: role-launch <role> <launch-dir> [args...]}"
+launch="${2:?usage: role-launch <role> <launch-dir> [args...]}"
+shift 2
+
+role_file="$("$here/role-resolve" path "$name" "$launch")"
+# _common.md is not passed on the command line: coms finds it next to the role
+# file, else in the shipped roles/. Checked here so a missing shared file fails
+# at launch instead of silently dropping the team rules from the prompt.
+"$here/role-resolve" common "$role_file" >/dev/null
+
+# ── roster ──────────────────────────────────────────────────────────────────
+roster="$("$here/coms-setting" PI_COMS_ROLES "$ROSTER_DEFAULT")"
+case ",${roster// /}," in
+  *",$name,"*) ;;
+  *) die "$name is not on the roster ($roster). Run /coms-roles in pi, or add it to PI_COMS_ROLES in coms.env." ;;
+esac
+
+# ── flags ───────────────────────────────────────────────────────────────────
+team="$("$here/coms-setting" PI_COMS_TEAM guppies)"
+rest=()
+has_model=0
+has_tools=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --team)   shift; [ $# -gt 0 ] || die "--team needs a value"; team="$1" ;;
+    --team=*) team="${1#--team=}" ;;
+    --model|--model=*|--provider|--provider=*)
+              has_model=1; rest+=("$1") ;;
+    -t|--tools|-t=*|--tools=*|-xt|--exclude-tools|-xt=*|--exclude-tools=*)
+              has_tools=1; rest+=("$1") ;;
+    *)        rest+=("$1") ;;
+  esac
+  shift
+done
+[ -n "$team" ] || die "--team value must not be empty"
+
+model=""
+if [ "$has_model" = 0 ]; then
+  model="$("$here/role-resolve" model "$name" "$role_file")"
+fi
+
+# ── tools and MCP ───────────────────────────────────────────────────────────
+key="$(printf '%s' "$name" | tr '[:lower:]-' '[:upper:]_')"
+tools=()
+requested=""
+if [ "$has_tools" = 0 ]; then
+  allow="$("$here/coms-setting" "PI_COMS_TOOLS_$key" "")"
+  xt=""
+  if [ -z "$allow" ]; then
+    xt="$("$here/role-field" "$role_file" exclude_tools)"
+    allow="$("$here/role-field" "$role_file" tools)"
+  fi
+  mcp="$("$here/coms-setting" "PI_COMS_MCP_$key" "")"
+  [ -n "$mcp" ] || mcp="$("$here/role-field" "$role_file" mcp)"
+  [ "$mcp" = none ] && mcp=""
+  mcp_globs=""
+  IFS=',' read -r -a servers <<< "${mcp// /}"
+  for s in ${servers[@]+"${servers[@]}"}; do
+    [ -n "$s" ] || continue
+    # pi names MCP tools mcp__<server>__<tool> with every char outside
+    # [A-Za-z0-9_] turned into _.
+    mcp_globs="$mcp_globs,mcp__$(printf '%s' "$s" | tr -c 'A-Za-z0-9_' '_')__*"
+  done
+  if [ -n "$xt" ]; then
+    tools=(--exclude-tools "$xt")
+  elif [ "$allow" = none ]; then
+    tools=(--tools "$TOOLS_CORE$mcp_globs")
+  elif [ -n "$allow" ]; then
+    tools=(--tools "$TOOLS_CORE,${allow// /}$mcp_globs")
+    requested="${allow// /}"
+  fi
+  [ -n "$mcp_globs" ] || tools+=(--no-mcp)
+fi
+
+cd "$launch"
+export PI_COMS_REQUESTED_TOOLS="$requested"
+exec pi --cname "$name" --role "$role_file" \
+        --project "$team" ${model:+--model "$model"} \
+        ${tools[@]+"${tools[@]}"} ${rest[@]+"${rest[@]}"}

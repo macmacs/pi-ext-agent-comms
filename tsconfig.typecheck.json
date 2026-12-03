@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "nodenext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "strict": false,
+    "types": ["node"]
+  },
+  "include": ["extensions/coms.ts", "extensions/editor-host.ts", "extensions/naming.ts", "extensions/coms-models.ts", "extensions/coms-roles.ts", "extensions/coms-setup.ts"]
+}

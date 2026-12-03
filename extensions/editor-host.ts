@@ -17,7 +17,7 @@
  *   const host = getEditorHost();
  *   const off = host.registerSegment({
  *     owner: "coms", zone: "bottom_right", order: 0,
- *     get: () => `@${name}`,
+ *     get: () => `%${name}`,
  *   });
  *   const offKeys = host.registerKeyHandler({
  *     owner: "coms", order: 0,
@@ -32,9 +32,9 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
-} from "@mariozechner/pi-coding-agent";
-import { CustomEditor } from "@mariozechner/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+} from "@earendil-works/pi-coding-agent";
+import { CustomEditor } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 // ━━ Shared contract (kept minimal & stable across host/client boundary) ━━━━
 
@@ -151,13 +151,13 @@ const byOrder = <T extends { order?: number }>(a: T, b: T) =>
   (a.order ?? 0) - (b.order ?? 0);
 
 class HostEditor extends CustomEditor {
-  constructor(
-    private _tui: any,
-    theme: any,
-    keybindings: any,
-    private host: EditorHost,
-  ) {
+  private _tui: any;
+  private host: EditorHost;
+
+  constructor(_tui: any, theme: any, keybindings: any, host: EditorHost) {
     super(_tui, theme, keybindings);
+    this._tui = _tui;
+    this.host = host;
   }
 
   override handleInput(data: string): void {

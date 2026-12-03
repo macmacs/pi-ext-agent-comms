@@ -1,172 +1,216 @@
 set dotenv-load := true
+# Lets shebang recipes read their args as "$@" so we can parse flags like --team.
+set positional-arguments
+
+# Repo root (where roles/ and scripts/ live). Resolved dynamically, no username
+# baked in: source_directory() is the directory of the file the call appears in,
+# so it resolves to this package both when you run just in the checkout and when
+# `/coms-setup` imports this justfile through the global shim (`just -g`). The
+# $HOME fallback only covers an incomplete package (no roles/ next to the
+# justfile). Override with PI_COMS_REPO for any other clone location.
+repo := env_var_or_default("PI_COMS_REPO", if path_exists(source_directory() / "roles") == "true" { source_directory() } else { home_directory() / "repos/local/pi-ext-agent-comms" })
+# The directory you actually ran `just` in — peers launch here so they inherit
+# that project's .pi/ extensions, AGENTS.md, RAG index, etc.
+here := invocation_directory()
+# ── settings ───────────────────────────────────────────────────────────────
+# Fallbacks for scripts/coms-setting, which resolves a setting at recipe
+# runtime. Precedence, highest first: an environment variable, the caller's
+# project .env (just loads it for recipes), the settings file at
+# ${XDG_CONFIG_HOME:-$HOME/.config}/just/coms.env, then coms-roles.env next to
+# it (written by /coms-roles), then these fallbacks. /coms-setup writes coms.env
+# as a commented template; keep durable values there, because this justfile is
+# reset by `pi update --extensions`.
+#
+# The default pool (PI_COMS_TEAM, fallback "guppies"), the roster and the core
+# tools are resolved in scripts/role-launch.
+# Where the backoffice knowledge base lives (its own .pi/ RAG extension +
+# AGENTS.md). $HOME-relative default.
+backoffice_fallback := home_directory() / "repos/backoffice"
+
+# Tools, roster and MCP grants for role peers are resolved in
+# scripts/role-launch (the core tool list lives there too). See docs/team.md.
+
+# Denylist fallback for `just lean` (your own session, not a role peer). See
+# the `lean` recipe for what is deliberately KEPT.
+lean_fallback := "ctx_purge,ctx_doctor,ctx_stats,ctx_upgrade,ctx_insight,aio-webpull,aio-webquery,aio-webmap,aio-webresearch,aio-webresult,aio-webcontent,mcp,mcpScript"
 
 default:
     @just --list
 
-# prime
+# ---------------------- setup ------------------------------------------------
 
-# Launch Claude Code and run /prime
-primecc:
-    claude --dangerously-skip-permissions --model "opus[1m]" "/prime"
-
-# Launch Pi and run /prime
-primepi:
-    pi "/prime"
-
-# g1
-
-# 1. default pi
-pi:
-    pi
-
-# 2. Pure focus pi: strip footer and status line entirely
-ext-pure-focus:
-    pi -e extensions/pure-focus.ts
-
-# 3. Minimal pi: model name + 10-block context meter
-ext-minimal:
-    pi -e extensions/minimal.ts -e extensions/theme-cycler.ts
-
-# 4. Cross-agent pi: load commands from .claude/, .gemini/, .codex/ dirs
-ext-cross-agent:
-    pi -e extensions/cross-agent.ts -e extensions/minimal.ts
-
-# 5. Purpose gate pi: declare intent before working, persistent widget, focus the system prompt on the ONE PURPOSE for this agent
-ext-purpose-gate:
-    pi -e extensions/purpose-gate.ts -e extensions/minimal.ts
-
-# 6. Customized footer pi: Tool counter, model, branch, cwd, cost, etc.
-ext-tool-counter:
-    pi -e extensions/tool-counter.ts
-
-# 7. Tool counter widget: tool call counts in a below-editor widget
-ext-tool-counter-widget:
-    pi -e extensions/tool-counter-widget.ts -e extensions/minimal.ts
-
-# 8. Subagent widget: /sub <task> with live streaming progress
-ext-subagent-widget:
-    pi -e extensions/subagent-widget.ts -e extensions/pure-focus.ts -e extensions/theme-cycler.ts
-
-# 9. TillDone: task-driven discipline — define tasks before working
-ext-tilldone:
-    pi -e extensions/tilldone.ts -e extensions/theme-cycler.ts
-
-#g2
-
-# 10. Agent team: dispatcher orchestrator with team select and grid dashboard
-ext-agent-team:
-    pi -e extensions/agent-team.ts -e extensions/theme-cycler.ts
-
-# Orchestrator: delegate-only main agent -> leads -> workers (persistent subagents)
-ext-orchestrator *args:
-    pi -e extensions/coms.ts -e extensions/subagent-widget.ts -e extensions/orchestrator.ts -e extensions/theme-cycler.ts {{args}}
-
-# 11. System select: /system to pick an agent persona as system prompt
-ext-system-select:
-    pi -e extensions/system-select.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts
-
-# 12. Launch with Damage-Control safety auditing
-ext-damage-control:
-    pi -e extensions/damage-control.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts
-
-# 12b. Damage-Control (continue): same rules, but blocked turns keep running with actionable feedback
-ext-damage-control-continue:
-    pi -e extensions/damage-control-continue.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts
-
-# 13. Agent chain: sequential pipeline orchestrator
-ext-agent-chain:
-    pi -e extensions/agent-chain.ts -e extensions/theme-cycler.ts
-
-#g3
-
-# 14. Pi Pi: meta-agent that builds Pi agents with parallel expert research
-ext-pi-pi:
-    pi -e extensions/pi-pi.ts -e extensions/theme-cycler.ts
-
-# 15. Session Replay: scrollable timeline overlay of session history (legit)
-ext-session-replay:
-    pi -e extensions/session-replay.ts -e extensions/minimal.ts
-
-# 16. Theme cycler: Ctrl+X forward, Ctrl+Q backward, /theme picker
-ext-theme-cycler:
-    pi -e extensions/theme-cycler.ts -e extensions/minimal.ts
-
-# utils
-
-# Open pi with one or more stacked extensions in a new terminal: just open minimal tool-counter
-open +exts:
+# Install is two manual steps, because the first one cannot be a recipe:
+#   1. pi install git:github.com/macmacs/pi-ext-agent-comms
+#   2. restart pi, then run /coms-setup to wire `just -g`
+# Old `just install-global` recipe deleted with the coms-net restructure.
+# Typecheck the extensions with the repo's own pinned tsc (5.9.3). Deliberately
+# does NOT run npm install for you: a recipe that mutates node_modules behind
+# your back is a surprise, and the install is a one-time step.
+# Covers coms.ts, editor-host.ts and naming.ts; see tsconfig.typecheck.json.
+#   npm install     # once
+#   just typecheck
+[doc("Typecheck the extensions with the repo's pinned tsc")]
+typecheck:
     #!/usr/bin/env bash
-    args=""
-    for ext in {{exts}}; do
-        args="$args -e extensions/$ext.ts"
-    done
-    cmd="cd '{{justfile_directory()}}' && pi$args"
-    escaped="${cmd//\\/\\\\}"
-    escaped="${escaped//\"/\\\"}"
-    osascript -e "tell application \"Terminal\" to do script \"$escaped\""
+    set -euo pipefail
+    tsc="{{repo}}/node_modules/typescript/bin/tsc"
+    if [ ! -f "$tsc" ]; then
+      echo "typecheck: no local typescript found at $tsc" >&2
+      echo "  run 'npm install' in {{repo}} first (installs the pinned tsc + pi type deps)" >&2
+      exit 1
+    fi
+    cd "{{repo}}" && node "$tsc" -p tsconfig.typecheck.json
+    echo "→ typecheck clean"
 
-# Open every extension in its own terminal window
-all:
-    just open pi
-    just open pure-focus 
-    just open minimal theme-cycler
-    just open cross-agent minimal
-    just open purpose-gate minimal
-    just open tool-counter
-    just open tool-counter-widget minimal
-    just open subagent-widget pure-focus theme-cycler
-    just open tilldone theme-cycler
-    just open agent-team theme-cycler
-    just open system-select minimal theme-cycler
-    just open damage-control minimal theme-cycler
-    just open agent-chain theme-cycler
-    just open pi-pi theme-cycler
+# Run the tracked check harnesses in tests/. Plain node; every run is sandboxed
+# (scratch XDG_CONFIG_HOME / PI_CODING_AGENT_DIR / PI_COMS_DIR), so nothing on
+# the real machine is touched. `check` needs a global `pi` for the two RPC
+# checks. `check-install` additionally needs network and a pushed main: it
+# clones the git install and asserts the clone matches origin/main, so it only
+# makes sense once the current commit is what origin/main carries.
+# Shared precondition: the harnesses import the pi packages, so an installed
+# clone (no node_modules; all deps are devDependencies) gets a clear error
+# instead of a resolver stack.
+_node-modules:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -d "{{repo}}/node_modules" ]; then
+      echo "no node_modules in {{repo}}" >&2
+      echo "  run 'npm install' there first (the harnesses import the pi packages)" >&2
+      exit 1
+    fi
 
-# ------------------------ editor-host (shared border chrome) ------------------------
+[doc("Run the tracked check harnesses (tests/)")]
+check: _node-modules
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{repo}}"
+    node tests/coms-core.mjs
+    node tests/coms-setup.mjs
+    node tests/coms-setup-realpi.mjs
+    node tests/coms-roundtrip.mjs
+    node tests/coms-respawn.mjs
+    node tests/coms-interrupt.mjs
+    node tests/coms-settings.mjs
+    node tests/coms-models.mjs
+    node tests/coms-roles.mjs
+    echo "→ check clean"
 
-# Editor host + an example client that adds the git branch to the top-right border.
-# Stack more clients by adding their -e flags; each registers its own segments/keys.
-ext-editor-host *args:
-    pi -e extensions/editor-host.ts -e extensions/example-border-segment.ts {{args}}
+[doc("Run the git-install harness (network; compares against origin/main)")]
+check-install: _node-modules
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{repo}}"
+    node tests/git-install.mjs
 
-# ------------------------ coms + coms-net (HTTP/SSE hub) ------------------------
+# ---------------------- coms (local P2P, unix sockets) ----------------------
+# These assume coms is installed globally (run `/coms-setup`). If it is not,
+# add `-e {{repo}}/extensions/coms.ts` to the pi invocation.
 
-# Coms: peer-to-peer, same machine messaging between Pi agents
-# Agent name flag is --cname (pi owns --name). Pass both so pi's session and the
-# coms agent share a name, e.g.: just local-coms --name dev --cname dev --color "#72F1B8"
+# Local peer in the CURRENT directory:
+#   just local-coms --name dev --cname dev --color "#72F1B8"
+[doc("Plain local peer in the current dir (args go straight to pi)")]
 local-coms *args:
-    pi -e extensions/coms.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts {{args}}
+    cd "{{here}}" && pi {{args}}
 
-# Start a local coms-net server (binds 127.0.0.1, OS-claimed port)
-# Auto-kills any stale process holding the pinned port first.
-coms-net-server:
-    -lsof -ti :${PI_COMS_NET_PORT:-52965} | xargs -r kill -TERM 2>/dev/null
-    bun scripts/coms-net-server.ts
+# Your own session, minus the tools you almost never call by hand.
+#
+# Unlike a role peer this is a DENYlist, not an allowlist: your interactive
+# session lands in arbitrary projects, and an allowlist would silently swallow
+# whatever tools that project's .pi/ registers. `-xt` only removes what is named
+# here, so anything new still shows up.
+#
+# Kept on purpose, because these are the ones worth reaching for:
+#   ctx_batch_execute, ctx_execute, ctx_execute_file, ctx_search  (think-in-code)
+#   ctx_index, ctx_fetch_and_index                                (build the KB)
+#   aio-websearch, aio-webfetch                                   (search, read)
+#   jira, confluence, coms_*, and the built-ins
+#
+# Dropped: context-mode's diagnostics (you run those from the CLI when something
+# is actually broken), the six webaio tools that only matter for whole-site
+# crawls, and the MCP gateway pair.
+#
+#   just lean                     # or: just -g lean
+#   just lean --model litellm/claude-sonnet-4-6
+#   PI_LEAN_EXCLUDE="mcp,mcpScript" just lean      # tune it without editing here
+[doc("pi in the current dir with the rarely-used tools excluded")]
+lean *args:
+    @cd "{{here}}" && exec pi --exclude-tools "$("{{repo}}/scripts/coms-setting" PI_LEAN_EXCLUDE "{{lean_fallback}}")" {{args}}
 
-# Start a LAN-visible coms-net server (binds 0.0.0.0, requires PI_COMS_NET_AUTH_TOKEN)
-# Auto-kills any stale process holding the pinned port first.
-coms-net-server-lan:
-    -lsof -ti :${PI_COMS_NET_PORT:-52965} | xargs -r kill -TERM 2>/dev/null
-    PI_COMS_NET_HOST=0.0.0.0 bun scripts/coms-net-server.ts
+# Role-file peer (identity from <name>.md; replays across respawn).
+# Launches in the CURRENT directory, so it inherits that project's .pi/ setup.
+# Joins the default pool unless you pass --team; any other args go through to pi.
+# The role file is looked up in ./.pi/coms/roles/, then the user roles dir
+# (PI_COMS_ROLES_DIR, default ~/.config/just/coms-roles/), then the shipped
+# roles/. First match wins (scripts/role-resolve).
+# Model, highest first: --model on the command line, PI_COMS_MODEL_<ROLE> in the
+# environment, the same key in coms.env, then `model:` in the frontmatter (pi's
+# `<provider>/<id>[:<thinking>]` syntax). <ROLE> is upper case, `-` as `_`.
+# The role file goes in via coms' own --role, NOT --append-system-prompt: coms
+# reads identity from the frontmatter and injects the body plus _common.md
+# (next to the role file, else the shipped one) as ONE block at the very END of the system prompt, after
+# pi's AGENTS.md context files and skill list, so the style rule wins on
+# recency instead of being buried mid-prompt.
+#
+# Roster, tools and MCP: scripts/role-launch. A role that is not on the roster
+# (PI_COMS_ROLES) is refused. Tools come from PI_COMS_TOOLS_<ROLE>, else the
+# role file `tools:` / `exclude_tools:`; the core set (with codemode) is always
+# added. A role without an MCP grant (PI_COMS_MCP_<ROLE>, else `mcp:` in the
+# role file) starts with --no-mcp. Your own -t / --tools / -xt /
+# --exclude-tools on the command line wins outright.
+#   just role orchestrator   # or: builder / researcher / secops-dev / scribe
+#   just role builder --team frontend
+#   just role builder --team frontend --model openrouter/x-ai/grok-5
+[doc("Role-file peer (project, user or shipped roles) in the current dir")]
+role name *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shift                      # drop the role name; leaves only pass-through args
+    exec "{{repo}}/scripts/role-launch" "{{name}}" "{{here}}" "$@"
 
-# Pi with networked coms client (auto-discovers local server.json)
-# Agent name flag is --cname (pi owns --name). Pass both so pi's session and the
-# coms-net agent share a name, e.g.: just coms --name dev --cname dev --server-url http://… --auth-token …
-coms *args:
-    pi -e extensions/coms-net.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts {{args}}
+# Backoffice peer: pinned to the backoffice dir (its local RAG extension +
+# AGENTS.md) with the backoffice role identity replayed across respawn.
+# Always lands there regardless of where you invoke it from.
+#   just backoffice
+#   just backoffice --team frontend
+#   PI_BACKOFFICE_DIR=/other/path just backoffice
+[doc("Backoffice peer, always pinned to PI_BACKOFFICE_DIR")]
+backoffice *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bo="$("{{repo}}/scripts/coms-setting" PI_BACKOFFICE_DIR "{{backoffice_fallback}}")"
+    test -d "$bo" || { echo "backoffice dir $bo not found (set PI_BACKOFFICE_DIR, or PI_BACKOFFICE_DIR in the coms.env settings file)" >&2; exit 1; }
+    exec "{{repo}}/scripts/role-launch" backoffice "$bo" "$@"
 
-# coms-net with gpt-5.5 (extra args still pass through, e.g. --name dev --cname dev)
-coms1 *args:
-    pi -e extensions/coms-net.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts --provider openai --model gpt-5.5 {{args}}
+# List coms pools (teams) and who is registered in each.
+#   just teams
+[doc("List coms pools and who is registered in each")]
+teams:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="${PI_COMS_DIR:-$HOME/.pi/coms}/projects"
+    test -d "$root" || { echo "no pools yet ($root)"; exit 0; }
+    found=0
+    for d in "$root"/*/; do
+      [ -d "$d/agents" ] || continue
+      p="$(basename "$d")"
+      names=""
+      for f in "$d/agents"/*.json; do
+        [ -e "$f" ] || continue
+        names="$names $(basename "$f" .json)"
+      done
+      [ -n "$names" ] || continue
+      found=1
+      printf "%-22s%s\n" "$p" "$names"
+    done
+    [ "$found" = 1 ] || echo "no agents registered under $root"
 
-# coms-net with claude-opus-4-7
-coms2 *args:
-    pi -e extensions/coms-net.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts --model claude-opus-4-7 {{args}}
+# ---------------------- respawn demo -------------------------------------------
 
-# coms-net with deepseek/deepseek-v4-pro
-coms3 *args:
-    pi -e extensions/coms-net.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts --model deepseek/deepseek-v4-pro {{args}}
-
-# coms-net with z-ai/glm-5.1
-coms4 *args:
-    pi -e extensions/coms-net.ts -e extensions/minimal.ts -e extensions/theme-cycler.ts --model z-ai/glm-5.1 {{args}}
+# Scripted respawn smoke test between two role-file peers (orchestrator + researcher).
+#   just respawn-demo                          # print the scripted steps
+#   just respawn-demo sid researcher           # current registered session id (snapshot before)
+#   just respawn-demo verify researcher "respawned for the smoke test"
+[doc("Scripted respawn smoke test between two role peers")]
+respawn-demo *args="":
+    "{{repo}}/scripts/respawn-demo.sh" {{args}}

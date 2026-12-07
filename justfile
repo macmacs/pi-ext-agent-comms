@@ -94,6 +94,7 @@ check: _node-modules
     node tests/coms-settings.mjs
     node tests/coms-models.mjs
     node tests/coms-roles.mjs
+    node tests/coms-team.mjs
     echo "→ check clean"
 
 [doc("Run the git-install harness (network; compares against origin/main)")]
@@ -181,6 +182,33 @@ backoffice *args:
     bo="$("{{repo}}/scripts/coms-setting" PI_BACKOFFICE_DIR "{{backoffice_fallback}}")"
     test -d "$bo" || { echo "backoffice dir $bo not found (set PI_BACKOFFICE_DIR, or PI_BACKOFFICE_DIR in the coms.env settings file)" >&2; exit 1; }
     exec "{{repo}}/scripts/role-launch" backoffice "$bo" "$@"
+
+# ---------------------- tmux team --------------------------------------------
+# Both recipes are the same launcher (scripts/coms-team): one tmux session
+# coms-<pool>, one main-vertical pane per role (the first role gets the big
+# left pane). Pass --windows for one window per role instead, and --iterm to
+# show the panes as native iTerm2 split panes (tmux -CC). Each pane runs
+# scripts/role-launch, so roster, models, tools and MCP grants resolve like
+# `just role`. backoffice still lands in PI_BACKOFFICE_DIR. Every role is
+# checked before tmux starts. Running it again for the same pool replaces the
+# session. Pane borders carry the role names; prefix-z zooms one pane.
+
+# Whole team in one tmux session on the default pool (PI_COMS_TEAM, else
+# guppies).
+#   just team orchestrator builder scribe researcher
+#   just team --windows orchestrator builder
+#   just team --iterm orchestrator builder scribe
+[doc("Roles in one tmux session on the default pool (--windows, --iterm)")]
+team +roles:
+    @"{{repo}}/scripts/coms-team" --repo "{{repo}}" --pool "$("{{repo}}/scripts/coms-setting" PI_COMS_TEAM guppies)" --dir "{{here}}" --backoffice-dir "$("{{repo}}/scripts/coms-setting" PI_BACKOFFICE_DIR "{{backoffice_fallback}}")" {{roles}}
+
+# Same, on a named pool. Run several teams side by side.
+#   just role-team frontend orchestrator builder scribe
+#   just role-team ops --windows backoffice secops-dev
+#   just role-team frontend --iterm orchestrator builder
+[doc("Roles in one tmux session on a named pool (--windows, --iterm)")]
+role-team team_name +roles:
+    @"{{repo}}/scripts/coms-team" --repo "{{repo}}" --pool "{{team_name}}" --dir "{{here}}" --backoffice-dir "$("{{repo}}/scripts/coms-setting" PI_BACKOFFICE_DIR "{{backoffice_fallback}}")" {{roles}}
 
 # List coms pools (teams) and who is registered in each.
 #   just teams

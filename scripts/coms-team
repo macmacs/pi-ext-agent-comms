@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Launch a set of role peers into one tmux session.
+#
+#   scripts/coms-team --repo <repo> --pool <name> --dir <launch-dir> \
+#                     [--backoffice-dir <dir>] [--windows|--tiled] [--iterm] <role>...
+#
+# The single implementation behind `just team` (default pool) and
+# `just role-team <pool>` (named pool). The session is named coms-<pool>, so
+# several pools can run side by side. Running it again for the same pool
+# replaces that session.
+#
+# Default layout is tiled: all roles in ONE window as main-vertical panes, the
+# first role getting the big left pane. `--windows` gives one window per role.
+# `--iterm` (or PI_COMS_TMUX_CC=1) attaches with `tmux -CC`, so iTerm2 shows
+# the panes as native split panes and the windows as native tabs.
+#
+# Each pane runs scripts/role-launch, the same launcher as `just role`, so
+# roster, model, tools and MCP grants resolve exactly as for a single peer.
+# backoffice launches in --backoffice-dir, like `just backoffice`.
+#
+# Why the args are explicit rather than derived:
+#   --repo            the justfile resolves it (PI_COMS_REPO / source_directory());
+#                     re-deriving it here could diverge.
+#   --dir             recipes run with pwd = justfile dir, not the dir you ran
+#                     just in. Peers must launch in your dir to pick up that
+#                     project's .pi/, AGENTS.md and local roles.
+#   --backoffice-dir  resolved by the justfile with the same fallback as
+#                     `just backoffice`.
+set -euo pipefail
+
+# Share of the window width for the main pane in tiled mode. A percentage, not
+# a column count, so it adapts to the window size.
+main_width="${PI_COMS_MAIN_PANE_WIDTH:-60%}"
+
+repo="" pool="" dir="" bo_dir="" layout=tiled iterm=""
+roles=()
+# Roles arrive through just's `+roles` variadic, so a mode flag can land
+# anywhere in the list. Scan all of argv, so `--windows` works before, among,
+# or after the role names.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) shift; [ $# -gt 0 ] || { echo "coms-team: --repo needs a value" >&2; exit 1; }; repo="$1" ;;
+    --pool) shift; [ $# -gt 0 ] || { echo "coms-team: --pool needs a value" >&2; exit 1; }; pool="$1" ;;
+    --dir)  shift; [ $# -gt 0 ] || { echo "coms-team: --dir needs a value" >&2; exit 1; }; dir="$1" ;;
+    --backoffice-dir) shift; [ $# -gt 0 ] || { echo "coms-team: --backoffice-dir needs a value" >&2; exit 1; }; bo_dir="$1" ;;
+    --windows) layout=windows ;;
+    --tiled)   layout=tiled ;;
+    --iterm)   iterm=1 ;;
+    --)     shift; while [ $# -gt 0 ]; do roles+=("$1"); shift; done; break ;;
+    -*)     echo "coms-team: unknown flag $1" >&2; exit 1 ;;
+    *)      roles+=("$1") ;;
+  esac
+  shift
+done
+set -- ${roles[@]+"${roles[@]}"}
+
+test -n "$repo" || { echo "coms-team: --repo is required" >&2; exit 1; }
+test -n "$pool" || { echo "coms-team: --pool must not be empty" >&2; exit 1; }
+test -x "$repo/scripts/role-launch" || { echo "coms-team: no scripts/role-launch under $repo (set PI_COMS_REPO)" >&2; exit 1; }
+[ $# -gt 0 ] || { echo "coms-team: name at least one role" >&2; exit 1; }
+command -v tmux >/dev/null || { echo "coms-team: tmux is not installed (brew install tmux / apt install tmux)" >&2; exit 1; }
+# Empty --dir (or a dir that has gone away) falls back to $HOME rather than
+# letting tmux inherit some unrelated cwd.
+if [ -z "$dir" ] || [ ! -d "$dir" ]; then dir="$HOME"; fi
+
+launch="$repo/scripts/role-launch"
+
+# Where a role launches: backoffice is pinned to its own dir (local RAG
+# extension + AGENTS.md), every other role to --dir.
+launch_dir() {
+  if [ "$1" = backoffice ]; then printf '%s' "$bo_dir"; else printf '%s' "$dir"; fi
+}
+
+# Validate every role up front and name every problem, so a typo fails before
+# any pane exists. role-launch in check mode runs the same role lookup and
+# roster check as a real launch, then exits.
+bad=0
+for r in "$@"; do
+  case "$r" in
+    _*) echo "coms-team: '$r' is a shared fragment, not a role" >&2; bad=1; continue ;;
+  esac
+  if [ "$r" = backoffice ] && [ ! -d "$bo_dir" ]; then
+    echo "coms-team: backoffice dir '${bo_dir}' not found (set PI_BACKOFFICE_DIR)" >&2
+    bad=1; continue
+  fi
+  PI_COMS_LAUNCH_CHECK=1 "$launch" "$r" "$(launch_dir "$r")" >/dev/null || bad=1
+done
+if [ "$bad" = 1 ]; then
+  avail="$("$repo/scripts/role-resolve" list "$dir" 2>/dev/null | cut -f1 | tr '\n' ' ' || true)"
+  echo "available: ${avail% }" >&2
+  exit 1
+fi
+
+# Shell string tmux hands to sh -c for one pane.
+launch_cmd() {
+  printf 'exec %q %q %q --team %q' "$launch" "$1" "$(launch_dir "$1")" "$pool"
+}
+
+# A running tmux server keeps the environment it started with, so a new pane
+# would not see a PI_* or XDG_CONFIG_HOME you exported in this shell. Hand them
+# (and PATH, so pi and just resolve the same way) to every pane explicitly.
+envs=()
+while IFS= read -r name; do
+  envs+=(-e "$name=${!name}")
+done < <(compgen -e | grep -E '^(PI_[A-Za-z0-9_]*|XDG_CONFIG_HOME|PATH)$' || true)
+
+# Kept intact because the tiled path shifts "$@" while splitting and still
+# needs the full ordered list to pair roles with pane ids afterwards.
+all_roles=("$@")
+
+sess="coms-$pool"
+tmux kill-session -t "=$sess" 2>/dev/null || true
+
+if [ "$layout" = tiled ]; then
+  # A detached `new-session -d` is created at `default-size` (80x24), and tmux
+  # scales an existing layout PROPORTIONALLY when a client of another size
+  # attaches. So 60% at 80 cols becomes 127 of 240, not 143. Create the session
+  # at the real terminal size so the percentage resolves once, correctly.
+  # Read the size from the controlling terminal: `tput cols` reads stdout,
+  # which is redirected in a pipeline and then reports 80.
+  size=()
+  tty_dev="$(tty 2>/dev/null || true)"
+  [ -c "${tty_dev:-}" ] || tty_dev=/dev/tty
+  if term_size=$( { stty size <"$tty_dev"; } 2>/dev/null ); then
+    term_lines="${term_size%% *}"
+    term_cols="${term_size##* }"
+    if [ "${term_cols:-0}" -gt 0 ] 2>/dev/null && [ "${term_lines:-0}" -gt 0 ] 2>/dev/null; then
+      size=(-x "$term_cols" -y "$term_lines")
+    fi
+  fi
+
+  # One window, one pane per role. The window is named after the first role
+  # only as a label; pane titles below tell the panes apart.
+  win="$(tmux new-session -d -s "$sess" -n "$1" -c "$dir" ${size[@]+"${size[@]}"} -P -F '#{window_id}')"
+  # remain-on-exit is a window option and covers every pane in it. `failed`
+  # keeps only crashed panes, so a peer that dies on boot leaves its error on
+  # screen instead of the pane vanishing.
+  tmux set-option -w -t "$win" remain-on-exit failed
+  tmux set-option -w -t "$win" main-pane-width "$main_width"
+  tmux set-option -w -t "$win" pane-border-status top
+  tmux set-option -w -t "$win" pane-border-format ' #{pane_title} '
+
+  # Panes are created empty and respawned with the real command: a peer that
+  # dies during boot could exit before set-option lands, and the pane would
+  # close anyway.
+  panes=("$(tmux list-panes -t "$win" -F '#{pane_id}')")
+  shift
+  for _ in "$@"; do
+    panes+=("$(tmux split-window -t "$win" -c "$dir" -P -F '#{pane_id}')")
+    # Re-layout after every split: otherwise tmux halves the pane it split
+    # from and runs out of room after a few roles.
+    tmux select-layout -t "$win" main-vertical
+  done
+
+  i=0
+  for r in "${all_roles[@]}"; do
+    pane="${panes[$i]}"
+    # pi sets its own pane title with an OSC escape, which would overwrite the
+    # role label. allow-set-title is a pane option and survives respawn-pane.
+    tmux set-option -p -t "$pane" allow-set-title off
+    tmux select-pane -t "$pane" -T "$r"
+    tmux respawn-pane -k -t "$pane" -c "$(launch_dir "$r")" ${envs[@]+"${envs[@]}"} "$(launch_cmd "$r")"
+    i=$((i + 1))
+  done
+  # respawn-pane can perturb sizes, so assert the layout once more.
+  tmux select-layout -t "$win" main-vertical
+  tmux select-pane -t "${panes[0]}"
+  # No tty, so the layout was built at 80x24 and gets scaled on attach. A
+  # one-shot client-resized hook re-runs the layout against the real client,
+  # then removes itself. client-attached fires too early (before the client
+  # size reaches the window). A hook left armed would undo manual resizes on
+  # every later terminal resize. Measured on tmux 3.7b, see docs/team.md.
+  if [ ${#size[@]} -eq 0 ]; then
+    tmux set-hook -t "$sess" client-resized \
+      "select-layout -t $win main-vertical ; set-hook -ut $sess client-resized"
+  fi
+else
+  first_window=""
+  for r in "$@"; do
+    if [ -z "$first_window" ]; then
+      # -P -F captures the real window id: base-index is user config, so
+      # "$sess:1" is not reliably the first window.
+      first_window="$(tmux new-session -d -s "$sess" -n "$r" -c "$dir" -P -F '#{window_id}')"
+      win="$first_window"
+    else
+      win="$(tmux new-window -t "$sess" -n "$r" -c "$dir" -P -F '#{window_id}')"
+    fi
+    # remain-on-exit has no session-level inheritance, and a global (-g) set
+    # would leak into your other tmux windows.
+    tmux set-option -w -t "$win" remain-on-exit failed
+    tmux respawn-window -k -t "$win" -c "$(launch_dir "$r")" ${envs[@]+"${envs[@]}"} "$(launch_cmd "$r")"
+  done
+  tmux select-window -t "$first_window"
+fi
+
+# How to show the session. --iterm or PI_COMS_TMUX_CC=1 (environment or
+# coms.env) attaches in control mode, so iTerm2 draws the panes as native
+# split panes and the windows as native tabs. Control mode in any other
+# terminal prints raw protocol text, so outside iTerm2 fall back to a plain
+# attach. iTerm2 sets TERM_PROGRAM locally and LC_TERMINAL (also over ssh).
+[ -n "$iterm" ] || [ "$("$repo/scripts/coms-setting" PI_COMS_TMUX_CC "")" != 1 ] || iterm=1
+attach=(attach -t "=$sess")
+hint="tmux attach -t $sess"
+if [ -n "$iterm" ]; then
+  if [ "${TERM_PROGRAM:-}" = iTerm.app ] || [ "${LC_TERMINAL:-}" = iTerm2 ]; then
+    attach=(-CC attach -t "=$sess")
+    hint="tmux -CC attach -t $sess"
+  else
+    echo "coms-team: --iterm needs iTerm2 (TERM_PROGRAM/LC_TERMINAL say otherwise); using a plain tmux attach" >&2
+  fi
+fi
+
+# Nesting tmux inside tmux errors with "sessions should be nested with care";
+# from inside a client, switch to the new session instead of attaching (also
+# with PI_COMS_TMUX_CC: an iTerm2 control-mode client follows the switch). The
+# fallback covers TMUX set with no attached client, where switch-client has no
+# client to move. PI_COMS_TEAM_NO_ATTACH=1 skips both (scripts and tests).
+if [ "${PI_COMS_TEAM_NO_ATTACH:-}" = 1 ]; then
+  echo "coms-team: session $sess is running; attach with: $hint" >&2
+elif [ -n "${TMUX:-}" ] && tmux switch-client -t "=$sess" 2>/dev/null; then
+  :
+elif ! tmux "${attach[@]}" 2>/dev/null; then
+  echo "coms-team: session $sess is running; attach with: $hint" >&2
+fi

@@ -19,7 +19,7 @@ jobs:
           cache: npm
       - uses: extractions/setup-just@v4
       # The j helper checks in tests/coms-setup.mjs run zsh; ubuntu-latest has none.
-      - run: sudo apt-get update && sudo apt-get install -y zsh
+      - run: sudo apt-get update && sudo apt-get install -y zsh tmux
       - run: npm ci
       # The RPC harnesses spawn `pi`; pin the same version as the dev dependencies.
       - run: npm i -g @earendil-works/pi-coding-agent@0.84.3

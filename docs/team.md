@@ -1,6 +1,6 @@
 # team
 
-Roles, the roster, recipes, pools, tools and MCP. The extension itself is
+Roles, the roster, recipes, pools, tmux, tools and MCP. The extension itself is
 documented in [coms.md](coms.md).
 
 Set up a machine with two commands in pi:
@@ -103,6 +103,8 @@ The short version is in the [README](../README.md). All of them:
 | `just local-coms *args` | plain local peer in the current dir; args go straight to pi, e.g. `just local-coms --name dev --cname dev` |
 | `just role <name> *args` | role-file peer in the current dir. `--team` picks the pool; model and tool flags come from the frontmatter; anything else goes to pi |
 | `just backoffice *args` | backoffice peer, always pinned to `PI_BACKOFFICE_DIR` (`~/repos/backoffice` by default), so it picks up that dir's local RAG extension and `AGENTS.md` |
+| `just team +roles` | the whole team in one tmux session, default pool |
+| `just role-team <pool> +roles` | same, on a named pool |
 | `just teams` | list pools and who is registered in each |
 | `just respawn-demo *args` | scripted respawn smoke test (see [coms.md](coms.md)) |
 | `just typecheck` | tsc over the extensions; needs `npm install` once in the package |
@@ -151,6 +153,96 @@ loaded) > the `coms.env` settings file > `guppies`.
 The same role name can run in two teams simultaneously (`builder` in `frontend`
 and `builder` in `backend`); pools are isolated. Within *one* pool a duplicate
 name gets suffixed (`builder2`).
+
+### A whole team in one tmux session
+
+`just team` starts several roles at once in one tmux session named
+`coms-<pool>`. By default all roles share **one window**, tiled
+`main-vertical`: the first role gets the big left pane, the rest stack on the
+right. `just team` uses the default pool, `just role-team` takes the pool name,
+so several teams can run side by side:
+
+```bash
+just team orchestrator builder scribe researcher   # pool "guppies" (or $PI_COMS_TEAM)
+just role-team frontend orchestrator builder scribe
+just role-team ops backoffice secops-dev
+just teams
+```
+
+Both recipes are one launcher, `scripts/coms-team`. What it does:
+
+- Each pane runs `scripts/role-launch`, the same as `just role`. So the
+  roster, models, tools and MCP grants are the same as for a single peer.
+- `backoffice` launches in `PI_BACKOFFICE_DIR`, like `just backoffice`. All
+  other roles launch in your current dir.
+- It checks every role (role file and roster) before tmux starts. A typo fails
+  with the list of roles you can use, and nothing is spawned.
+- It passes your `PI_*`, `XDG_CONFIG_HOME` and `PATH` to every pane. A tmux
+  server that is already running would otherwise keep its old environment.
+- Inside tmux it uses `switch-client`, outside it uses `attach`.
+  `PI_COMS_TEAM_NO_ATTACH=1` does neither (for scripts).
+- `remain-on-exit failed`: a peer that dies on boot leaves its error on screen.
+- Running it again for the same pool replaces the old `coms-<pool>` session.
+
+Each pane border shows its role name. `prefix-z` zooms one pane to full screen
+(again to unzoom). `prefix-o` and `prefix-arrow` move between panes.
+
+Pass `--windows` for one window per role. The flag works anywhere in the list:
+
+```bash
+just team --windows orchestrator builder scribe
+just team orchestrator builder --windows            # same thing
+```
+
+To stop a team, kill its session: `tmux kill-session -t coms-<pool>`. Every
+peer in it stops. `just team` for the same pool also replaces it.
+
+#### iTerm2 tmux integration
+
+Add `--iterm` and the launcher attaches with `tmux -CC`. iTerm2 then draws
+each tmux pane as a native split pane and each tmux window as a native tab.
+One command, like the other flags it works anywhere in the list:
+
+```bash
+just team --iterm orchestrator builder scribe researcher
+just role-team frontend --iterm --windows orchestrator builder
+```
+
+To make it the default, set `PI_COMS_TMUX_CC=1` in `coms.env` (or the
+environment). Outside iTerm2 (neither `TERM_PROGRAM=iTerm.app` nor
+`LC_TERMINAL=iTerm2`) the launcher warns and does a plain attach, because
+control mode in another terminal prints raw protocol text.
+
+Differences from plain tmux:
+
+- iTerm2 does not draw the pane borders, so the role names on them are gone.
+  `--windows` puts the role names on the tabs instead.
+- Closing an iTerm2 pane, tab or window kills that tmux pane, window or
+  session, so those peers stop. To leave and keep them running, use
+  Shell > tmux > Detach. Come back with `tmux -CC attach -t coms-<pool>`.
+- tmux keys become iTerm2 keys: `Cmd-Shift-Enter` zooms a pane, `Cmd-[` and
+  `Cmd-]` move between panes.
+
+Start it from an iTerm2 tab that is not inside tmux. Inside tmux the launcher
+uses `switch-client` as usual.
+
+`--tiled` is accepted too. The main pane takes `60%` of the width; change it
+with `PI_COMS_MAIN_PANE_WIDTH` (any tmux `main-pane-width` value, like `55%` or
+a column count).
+
+Two tmux quirks the tiled layout works around:
+
+- A detached `new-session` starts at 80x24, and tmux scales the layout on
+  attach, so `60%` turns into about 53%. The launcher creates the session at
+  your real terminal size.
+- pi sets its own pane title, so each pane gets `allow-set-title off` before
+  the role name is set.
+
+Without a terminal (no tty) the session really is 80x24. Then a one-shot
+`client-resized` hook re-runs `select-layout` once a client attaches, and
+removes itself. Measured on tmux 3.7b, 240 columns, three panes: no hook 127
+cols, `client-attached` 127 (it fires too early), `client-resized` 143, the
+intended 60%. A hook that stays armed would undo every manual pane resize.
 
 ## Per-role models
 

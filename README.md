@@ -89,6 +89,8 @@ just -g role builder
 ```
 
 Start `just -g role scribe` in another terminal to give it someone to talk to.
+Or start the whole team at once in one tmux session:
+`just -g team orchestrator builder scribe researcher`.
 Each peer reads its identity (name, color, model, tool budget, MCP grant) from
 `<name>.md` and registers in the default pool (`guppies`). Only roles on the
 roster launch: by default orchestrator, builder, researcher and scribe. Role files are looked up in
@@ -114,6 +116,8 @@ roster launch: by default orchestrator, builder, researcher and scribe. Role fil
 |---|---|
 | `role <name>` | role-file peer in the current dir (`--team <pool>` picks the pool) |
 | `backoffice` | backoffice peer, pinned to `PI_BACKOFFICE_DIR` |
+| `team <roles...>` | the whole team in one tmux session, one pane per role |
+| `role-team <pool> <roles...>` | same, on a named pool (`--windows` gives one window per role, `--iterm` native iTerm2 panes) |
 | `teams` | list pools and who is registered in each |
 | `local-coms` | plain peer in the current dir, no role file |
 | `lean` | your own session, minus the rarely-used tools |
@@ -133,7 +137,8 @@ Roles, the roster, pools, per-role models, tool budgets and MCP grants live in
 | `PI_COMS_ROLES` | `orchestrator,builder,researcher,scribe` | the roster: roles that may launch and are named in prompts |
 | `PI_COMS_TOOLS_<ROLE>` | unset | per-machine role tools; replaces `tools:` in the role file (`none` = core only) |
 | `PI_COMS_MCP_<ROLE>` | unset | per-machine MCP grant; replaces `mcp:` in the role file (`none` = `--no-mcp`) |
-| `PI_COMS_TEAM` | `guppies` | default pool for `role` / `backoffice` (override per-run with `--team`) |
+| `PI_COMS_TEAM` | `guppies` | default pool for `role` / `backoffice` / `team` (override per-run with `--team`) |
+| `PI_COMS_TMUX_CC` | unset | `1` = `team` / `role-team` always act as if `--iterm` was passed (iTerm2 tmux integration) |
 | `PI_COMS_ROLES_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/just/coms-roles` | your own role files, looked up after `./.pi/coms/roles/` and before the shipped `roles/` |
 | `PI_COMS_MODEL_<ROLE>` | unset | per-machine model for one role, e.g. `PI_COMS_MODEL_SECOPS_DEV`; beats `model:` in the role file, loses to `--model` |
 | `PI_COMS_CACHE_TTL_MS` | `300000` (5 min) | prompt-cache TTL used for the idle / `cache cold` marker in `coms_list` |
@@ -146,7 +151,7 @@ carry the identity for co-loaded extensions, and give `/reload` a stable name).
 `PI_PARENT_SESSION` is read-only; nothing in this repo or in pi sets it today, so
 every coms agent counts as root.
 
-`PI_COMS_TEAM`, `PI_BACKOFFICE_DIR`, `PI_LEAN_EXCLUDE` (the `just lean`
+`PI_COMS_TEAM`, `PI_BACKOFFICE_DIR`, `PI_COMS_TMUX_CC`, `PI_LEAN_EXCLUDE` (the `just lean`
 denylist), `PI_COMS_ROLES_DIR`, `PI_COMS_MODEL_<ROLE>` and the roster keys can
 also live in a settings file next to the shim,
 `${XDG_CONFIG_HOME:-$HOME/.config}/just/coms.env`; `/coms-setup` writes it once
@@ -168,7 +173,7 @@ just -g role builder    # registers in the scratch registry, invisible to the re
 ## Docs
 
 - [docs/coms.md](docs/coms.md) - registry, `%` mentions, respawn, TUI
-- [docs/team.md](docs/team.md) - roles, roster, recipes, pools, models, tool budgets, MCP
+- [docs/team.md](docs/team.md) - roles, roster, recipes, pools, tmux, models, tool budgets, MCP
 - [docs/multi-agent.md](docs/multi-agent.md) - example prompts, other pi patterns
 - [docs/troubleshooting.md](docs/troubleshooting.md) - install and setup failures
 

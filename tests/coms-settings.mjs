@@ -250,7 +250,9 @@ include("lean: settings file list", lean.stdout, "--exclude-tools from-file-a,fr
 const leanFallback = justG(xdgEmpty, proj, ["lean"]);
 include("lean: missing file falls back", leanFallback.stdout, "--exclude-tools ctx_purge,");
 
-check("team recipe is gone", justG(xdg, proj, ["team", "orchestrator"]).status !== 0);
+// The tmux launcher itself is covered by tests/coms-team.mjs.
+const summary = justG(xdg, proj, ["--summary"]).stdout.split(/\s+/);
+check("team recipes reach just -g", summary.includes("team") && summary.includes("role-team"), summary);
 
 // ── role lookup and model overrides through the recipes ────────────────────
 

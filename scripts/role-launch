@@ -61,6 +61,10 @@ case ",${roster// /}," in
   *) die "$name is not on the roster ($roster). Run /coms-roles in pi, or add it to PI_COMS_ROLES in coms.env." ;;
 esac
 
+# Check mode: scripts/coms-team validates every role this way before it builds
+# a tmux session, so a bad role fails before any pane exists.
+[ "${PI_COMS_LAUNCH_CHECK:-}" = 1 ] && exit 0
+
 # ── flags ───────────────────────────────────────────────────────────────────
 team="$("$here/coms-setting" PI_COMS_TEAM guppies)"
 rest=()

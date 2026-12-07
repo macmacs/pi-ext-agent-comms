@@ -183,3 +183,20 @@ does not have. pi would drop it without a word.
 
 **Fix.** Install the extension that brings the tool, or run `/coms-roles` and
 change that role's tools for this machine.
+
+## tmux panes are not the width you asked for
+
+**Symptom.** After `just team`, the main pane is not `PI_COMS_MAIN_PANE_WIDTH`
+(default `60%`).
+
+**Cause.** tmux builds a detached session at 80x24 and scales the layout on
+attach. The launcher works around this; see [team.md](team.md).
+
+**Fix.** Launch from a real terminal (without one, the fix only runs when a
+client attaches). If the width is still wrong, report it with `tmux -V`.
+
+## `just team` says tmux is not installed
+
+**Fix.** `brew install tmux` (macOS) or `sudo apt install tmux` (Debian,
+Ubuntu). `just role` works without tmux.
+
